@@ -261,6 +261,29 @@ TEST_F(StringImplTest, upperUnicode) {
   }
 }
 
+TEST_F(StringImplTest, upperUnicodeSpecialCasing) {
+  std::string output;
+  upper</*ascii=*/false, /*specialCasing=*/true>(
+      output, StringView("Stra\u00DFe"));
+  EXPECT_EQ(output, "STRASSE");
+
+  output.clear();
+  upper</*ascii=*/false, /*specialCasing=*/false>(
+      output, StringView("Stra\u00DFe"));
+  EXPECT_EQ(output, "STRA\u1E9EE");
+
+  // Tightly sized output buffer matching the exact expanded byte length.
+  {
+    const std::string input = "\u0390Stra\u00DFe";
+    const std::string expected = "\u0399\u0308\u0301STRASSE";
+    std::string exactBuffer(expected.size(), '\0');
+    auto written = upperUnicode</*specialCasing=*/true>(
+        exactBuffer.data(), exactBuffer.size(), input.data(), input.size());
+    EXPECT_EQ(written, expected.size());
+    EXPECT_EQ(exactBuffer, expected);
+  }
+}
+
 TEST_F(StringImplTest, lowerUnicode) {
   for (auto& testCase : getLowerUnicodeTestData()) {
     auto input = StringView(std::get<0>(testCase));

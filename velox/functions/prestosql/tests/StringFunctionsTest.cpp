@@ -832,6 +832,16 @@ TEST_F(StringFunctionsTest, upper) {
   for (int i = 0; i < 10; ++i) {
     EXPECT_EQ(result->valueAt(i), StringView("TEST UPPER"));
   }
+
+  // Presto upper uses single code point mappings without special casing.
+  EXPECT_EQ(
+      evaluateOnce<std::string>(
+          "upper(c0)", std::optional<std::string>("\u00DF")),
+      "\u1E9E");
+  EXPECT_EQ(
+      evaluateOnce<std::string>(
+          "upper(c0)", std::optional<std::string>("\uFB03")),
+      "\uFB03");
 }
 
 // Test lower vector function

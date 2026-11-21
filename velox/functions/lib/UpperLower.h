@@ -29,8 +29,22 @@ namespace facebook::velox::functions {
 /// @tparam greekFinalSigma If true, Greek final sigma rule is applied. For
 /// the uppercase letter Σ, if it appears at the end of a word, it becomes ς. In
 /// all other positions, it becomes σ. If false, it is always converted to σ.
-template <bool isLower, bool turkishCasing, bool greekFinalSigma>
+/// @tparam specialCasing If true, upper applies the multi code point mappings
+/// of Unicode SpecialCasing.txt as Spark does, e.g. 'ß' becomes 'SS'. If false,
+/// each code point maps to a single code point, e.g. 'ß' becomes 'ẞ'.
+template <
+    bool isLower,
+    bool turkishCasing,
+    bool greekFinalSigma,
+    bool specialCasing>
 class UpperLowerTemplateFunction : public exec::VectorFunction {
+  static_assert(
+      !isLower || !specialCasing,
+      "specialCasing only applies to upper");
+  static_assert(
+      isLower || (!turkishCasing && !greekFinalSigma),
+      "turkishCasing and greekFinalSigma only apply to lower");
+
  private:
   // String encoding wrappable function.
   template <bool isAscii>
@@ -45,7 +59,7 @@ class UpperLowerTemplateFunction : public exec::VectorFunction {
           stringImpl::lower<isAscii, turkishCasing, greekFinalSigma>(
               proxy, decodedInput->valueAt<StringView>(row));
         } else {
-          stringImpl::upper<isAscii, turkishCasing>(
+          stringImpl::upper<isAscii, specialCasing>(
               proxy, decodedInput->valueAt<StringView>(row));
         }
         proxy.finalize();

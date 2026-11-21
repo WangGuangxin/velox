@@ -217,12 +217,14 @@ void registerStringFunctions(const std::string& prefix) {
 
   using SparkUpperFunction = UpperLowerTemplateFunction<
       /*isLower=*/false,
-      /*turkishCasing=*/true,
-      /*greekFinalSigma=*/true>;
+      /*turkishCasing=*/false,
+      /*greekFinalSigma=*/false,
+      /*specialCasing=*/true>;
   using SparkLowerFunction = UpperLowerTemplateFunction<
       /*isLower=*/true,
       /*turkishCasing=*/true,
-      /*greekFinalSigma=*/true>;
+      /*greekFinalSigma=*/true,
+      /*specialCasing=*/false>;
   exec::registerVectorFunction(
       prefix + "upper",
       SparkUpperFunction::signatures(),
