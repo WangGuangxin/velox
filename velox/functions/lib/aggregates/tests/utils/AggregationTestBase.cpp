@@ -2157,4 +2157,24 @@ AggregationTestBase::AggregationTester::aggregateArgTypes() const {
   return argTypes;
 }
 
+uint32_t aggregateAndReadRowSize(
+    memory::MemoryPool* pool,
+    const std::string& name,
+    const TypePtr& intermediateType,
+    const std::vector<VectorPtr>& args) {
+  VELOX_CHECK(!args.empty());
+  std::vector<TypePtr> argTypes;
+  argTypes.reserve(args.size());
+  for (const auto& arg : args) {
+    argTypes.push_back(arg->type());
+  }
+  auto fn = createAggregateFunction(name, argTypes, /*config=*/{}, args);
+  auto groupRows = makeGroupRows(*fn, intermediateType, pool);
+  char* group = initializeGroup(*fn, *groupRows);
+  const SelectivityVector rows(args.front()->size());
+  std::vector<char*> groups(rows.size(), group);
+  fn->addRawInput(groups.data(), rows, args, false);
+  return groupRows->rowSize(group) - groupRows->fixedRowSize();
+}
+
 } // namespace facebook::velox::functions::aggregate::test
