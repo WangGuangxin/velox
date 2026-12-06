@@ -43,6 +43,9 @@
 
 namespace facebook::velox {
 class Config;
+namespace common {
+class Subfield;
+} // namespace common
 }
 namespace facebook::velox::wave {
 class WaveDataSource;
@@ -162,6 +165,13 @@ class ColumnHandle : public ISerializable {
   }
 
   folly::dynamic serialize() const override;
+
+  /// Returns a handle that reads just these paths while preserving the column
+  /// type. A null result means the connector cannot narrow this handle.
+  virtual std::shared_ptr<const ColumnHandle> withRequiredSubfields(
+      const std::vector<common::Subfield>& /*subfields*/) const {
+    return nullptr;
+  }
 
  protected:
   static folly::dynamic serializeBase(std::string_view name);

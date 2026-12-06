@@ -119,6 +119,29 @@ class VectorStream {
     lengths_.appendOne<int32_t>(totalLength_);
   }
 
+  // Writes the cumulative offsets for 'count' consecutive unit lengths.
+  void appendUnitLengths(int32_t count) {
+    constexpr int32_t kBatchSize = 64;
+    int32_t offsets[kBatchSize];
+    while (count > 0) {
+      const auto batchSize = std::min(count, kBatchSize);
+      for (int32_t i = 0; i < batchSize; ++i) {
+        offsets[i] = totalLength_ + i + 1;
+      }
+      lengths_.append<int32_t>(
+          folly::Range<const int32_t*>(offsets, batchSize));
+      totalLength_ += batchSize;
+      count -= batchSize;
+    }
+  }
+
+  // Writes selected flat strings in row order, including repeated ranges
+  // and zero offsets for nulls.
+  void appendFlatStringRanges(
+      const StringView* values,
+      const uint64_t* rawNulls,
+      folly::Range<const IndexRange*> ranges);
+
   void appendNulls(
       const uint64_t* nulls,
       int32_t begin,

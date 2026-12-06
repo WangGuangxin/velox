@@ -229,7 +229,35 @@ void ByteOutputStream::appendBits(
 }
 
 void ByteOutputStream::appendStringView(StringView value) {
-  appendStringView(static_cast<std::string_view>(value));
+  const auto size = value.size();
+  if (size == 0) {
+    return;
+  }
+  if (size > 16 || size > current_->size - current_->position) {
+    appendStringView(static_cast<std::string_view>(value));
+    return;
+  }
+
+  auto* out = current_->buffer + current_->position;
+  const auto* in = value.data();
+  auto copyEnds = [&](auto tag) {
+    using T = decltype(tag);
+    folly::storeUnaligned<T>(out, folly::loadUnaligned<T>(in));
+    folly::storeUnaligned<T>(
+        out + size - sizeof(T), folly::loadUnaligned<T>(in + size - sizeof(T)));
+  };
+  // A head and a tail word cover short strings without a call to memcpy
+  // or a read of bytes past the end of the StringView.
+  if (size >= 8) {
+    copyEnds(uint64_t{});
+  } else if (size >= 4) {
+    copyEnds(uint32_t{});
+  } else if (size >= 2) {
+    copyEnds(uint16_t{});
+  } else {
+    *out = *in;
+  }
+  current_->position += size;
 }
 
 void ByteOutputStream::appendStringView(std::string_view value) {

@@ -81,6 +81,9 @@ class HiveColumnHandle : public connector::FileColumnHandle {
     return schemaType();
   }
 
+  ColumnHandlePtr withRequiredSubfields(
+      const std::vector<common::Subfield>& subfields) const override;
+
   std::string toString() const override;
 
   folly::dynamic serialize() const override;

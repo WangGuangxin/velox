@@ -18,6 +18,10 @@
 
 #include <bit>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include <snappy.h>
 #include <thrift/lib/cpp2/FieldRef.h>
 #include <zlib.h>
@@ -824,6 +828,32 @@ void PageReader::decodeRepDefs(int32_t numTopLevelRows) {
   }
 }
 
+namespace {
+bool allPresentSingletonLists(
+    const int16_t* definitions,
+    const int16_t* repetitions,
+    int32_t size,
+    int16_t elementDefinition) {
+  int32_t i = 0;
+#if defined(__aarch64__)
+  const auto threshold = vdupq_n_s16(elementDefinition);
+  for (; i + 8 <= size; i += 8) {
+    const auto present = vcgeq_s16(vld1q_s16(definitions + i), threshold);
+    const auto first = vceqzq_s16(vld1q_s16(repetitions + i));
+    if (vminvq_u16(vandq_u16(present, first)) == 0) {
+      return false;
+    }
+  }
+#endif
+  for (; i < size; ++i) {
+    if (repetitions[i] != 0 || definitions[i] < elementDefinition) {
+      return false;
+    }
+  }
+  return true;
+}
+} // namespace
+
 int32_t PageReader::getLengthsAndNulls(
     LevelMode mode,
     const LevelInfo& info,
@@ -846,6 +876,24 @@ int32_t PageReader::getLengthsAndNulls(
           definitionLevels_.data() + begin, end - begin, info, &bits);
       break;
     case LevelMode::kList: {
+      const auto count = end - begin;
+      // In a top-level list, repetition level zero starts a new list. If
+      // every level starts a list and records a present element, emit the
+      // lengths directly instead of building and subtracting offsets.
+      if (count > 0 && count <= maxItems && lengths != nullptr &&
+          info.repLevel == 1 && info.repeatedAncestorDefLevel == 0 &&
+          allPresentSingletonLists(
+              definitionLevels_.data() + begin,
+              repetitionLevels_.data() + begin,
+              count,
+              info.defLevel)) {
+        std::fill_n(lengths, count, 1);
+        if (nulls != nullptr) {
+          bits::fillBits(
+              nulls, nullsStartIndex, nullsStartIndex + count, bits::kNotNull);
+        }
+        return count;
+      }
       DefRepLevelsToList(
           definitionLevels_.data() + begin,
           repetitionLevels_.data() + begin,

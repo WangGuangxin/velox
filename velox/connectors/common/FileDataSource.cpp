@@ -26,6 +26,7 @@
 #include "velox/common/time/CpuWallTimer.h"
 #include "velox/connectors/common/ExtractionUtils.h"
 #include "velox/connectors/common/FileConfig.h"
+#include "velox/core/ContainerMetadata.h"
 #include "velox/expression/ExprToSubfieldFilter.h"
 #include "velox/expression/FieldReference.h"
 
@@ -34,6 +35,29 @@ using facebook::velox::common::testutil::TestValue;
 namespace facebook::velox::connector {
 
 namespace {
+
+// A metadata-only reference to an array does not need its element values.
+bool readsArrayElements(const core::ITypedExpr& expr, std::string_view name) {
+  if (auto* field = dynamic_cast<const core::FieldAccessTypedExpr*>(&expr)) {
+    if (field->isInputColumn()) {
+      return field->name() == name;
+    }
+  }
+  if (expr.isInputKind()) {
+    return true;
+  }
+  if (auto* metadata = core::containerMetadataInput(expr)) {
+    const auto* input =
+        dynamic_cast<const core::FieldAccessTypedExpr*>(metadata);
+    if (input && input->isInputColumn() && input->name() == name) {
+      return false;
+    }
+  }
+  return std::any_of(
+      expr.inputs().begin(), expr.inputs().end(), [&](const auto& input) {
+        return readsArrayElements(*input, name);
+      });
+}
 
 void addOperationStatsToRuntimeStats(
     io::IoStatistics& ioStats,
@@ -211,8 +235,19 @@ FileDataSource::FileDataSource(
       const auto& name = subfield.baseName();
       auto it = subfields_.find(name);
       if (it != subfields_.end()) {
-        // Some subfields of the column are already projected out, we append the
-        // remainingFilter subfield
+        // A projection of all subscripts preserves array sizes and nulls.
+        // Adding a whole-column path for size or null checks would also read
+        // all its leaf values.
+        const auto channel = columnNames.find(name);
+        if (subfield.path().size() == 1 && channel != columnNames.end() &&
+            readColumnTypes[channel->second]->isArray() &&
+            std::any_of(it->second.begin(), it->second.end(), [](auto* path) {
+              return path->path().size() > 1 &&
+                  path->path()[1]->is(common::SubfieldKind::kAllSubscripts);
+            }) &&
+            !readsArrayElements(*remainingFilter, name)) {
+          continue;
+        }
         it->second.push_back(&subfield);
       } else if (columnNames.count(name) == 0) {
         // remainingFilter subfield's column is not projected out, we add the

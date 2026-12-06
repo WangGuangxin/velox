@@ -34,6 +34,13 @@ void serializeFlatVectorRanges(
   using T = typename TypeTraits<kind>::NativeType;
   auto* flatVector = vector->as<FlatVector<T>>();
   auto* rawValues = flatVector->rawValues();
+  if constexpr (std::is_same_v<T, StringView>) {
+    stream->appendFlatStringRanges(
+        rawValues,
+        flatVector->mayHaveNulls() ? flatVector->rawNulls() : nullptr,
+        ranges);
+    return;
+  }
   if (!flatVector->mayHaveNulls()) {
     for (auto& range : ranges) {
       stream->appendNonNull(range.size);
@@ -50,12 +57,7 @@ void serializeFlatVectorRanges(
           continue;
         }
         stream->appendNonNull();
-        if (std::is_same_v<T, StringView>) {
-          // Bunching consecutive non-nulls into one append does not work with
-          // strings because the lengths will then get out of order with the
-          // zero lengths produced by nulls.
-          stream->appendOne(rawValues[offset]);
-        } else if (firstNonNull == -1) {
+        if (firstNonNull == -1) {
           firstNonNull = offset;
           lastNonNull = offset;
         } else if (offset == lastNonNull + 1) {
@@ -68,7 +70,7 @@ void serializeFlatVectorRanges(
         }
       }
     }
-    if (firstNonNull != -1 && !std::is_same_v<T, StringView>) {
+    if (firstNonNull != -1) {
       stream->append<T>(folly::Range(
           &rawValues[firstNonNull], 1 + lastNonNull - firstNonNull));
     }
@@ -376,6 +378,19 @@ void serializeRowVectorRanges(
     return serializeIPPrefixRanges(vector, ranges, stream);
   }
   auto rowVector = vector->as<RowVector>();
+  if (!rowVector->mayHaveNulls()) {
+    int32_t count = 0;
+    for (const auto& range : ranges) {
+      count += range.size;
+    }
+    stream->appendNonNull(count);
+    stream->appendUnitLengths(count);
+    for (int32_t i = 0; i < rowVector->childrenSize(); ++i) {
+      serializeColumn(
+          rowVector->childAt(i), ranges, stream->childAt(i), scratch);
+    }
+    return;
+  }
   std::vector<IndexRange> childRanges;
   size_t totalOffsets = 0;
   for (const auto& range : ranges) {
