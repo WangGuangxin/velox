@@ -130,6 +130,9 @@ class HashProbe : public Operator {
   // miss can be handled by the join's existing unmatched-row path.
   void applyBloomFilterForJoinProbe();
 
+  void setIntegralRangeBound();
+  void applyIntegralRangeBound();
+
   // Invoked to wait for the hash table to be built by the hash build operators
   // asynchronously. The function also sets up the internal state for
   // potentially spilling input or reading spilled input or recursively spill
@@ -486,6 +489,12 @@ class HashProbe : public Operator {
 
   // Maps from column index in hash table to channel in 'filterInputType_'.
   std::vector<IdentityProjection> filterTableProjections_;
+
+  // Direct integral inequalities can reject rows that fall outside the build
+  // range before following any of the hash table's duplicate chains.
+  std::optional<bool> probeLessThanBuild_;
+  bool rangeUsesBigint_{false};
+  std::optional<int64_t> integralRangeBound_;
 
   // The following six fields are used in null-aware anti join filter
   // processing.

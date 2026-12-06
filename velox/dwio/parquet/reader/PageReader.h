@@ -502,6 +502,12 @@ class PageReader {
   // decompressed data for the page. Rep-def-data in V1, data alone in V2.
   BufferPtr decompressedData_;
 
+  // V1 repetition and definition levels share the compressed page with the
+  // values. Reuse a bounded prefix of pages decompressed for the levels pass.
+  std::vector<std::pair<uint64_t, BufferPtr>> preloadedPages_;
+  uint32_t preloadedPageBytes_{0};
+  uint32_t nextPreloadedPage_{0};
+
   // First byte of decompressed encoded data. Contains the encoded data as a
   // contiguous run of bytes.
   const char* pageData_{nullptr};

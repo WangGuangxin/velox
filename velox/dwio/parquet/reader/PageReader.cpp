@@ -344,6 +344,21 @@ void PageReader::prepareDataPageV1(const PageHeader& pageHeader, int64_t row) {
   const uint32_t uncompressedPageSize = checkedPageSize(
       *pageHeader.uncompressed_page_size(), "uncompressed page size");
   setPageRowInfo(row == kRepDefOnly);
+  BufferPtr preloaded;
+  if (row != kRepDefOnly) {
+    while (nextPreloadedPage_ < preloadedPages_.size()) {
+      auto& [offset, buffer] = preloadedPages_[nextPreloadedPage_];
+      if (offset > pageDataStart_) {
+        break;
+      }
+      if (offset == pageDataStart_) {
+        preloaded = std::move(buffer);
+      } else {
+        buffer.reset();
+      }
+      ++nextPreloadedPage_;
+    }
+  }
   if (row != kRepDefOnly && numRowsInPage_ != kRowsUnknown &&
       numRowsInPage_ + rowOfPage_ <= row) {
     dwio::common::skipBytes(
@@ -354,21 +369,34 @@ void PageReader::prepareDataPageV1(const PageHeader& pageHeader, int64_t row) {
 
     return;
   }
-  pageData_ = readBytes(static_cast<int32_t>(compressedPageSize), pageBuffer_);
-  if (codec_ != common::CompressionKind::CompressionKind_NONE) {
-    pageData_ =
-        decompressData(pageData_, compressedPageSize, uncompressedPageSize);
+  if (preloaded) {
+    skipBytes(compressedPageSize, inputStream_.get(), bufferStart_, bufferEnd_);
+    decompressedData_ = std::move(preloaded);
+    pageData_ = decompressedData_->as<char>();
   } else {
-    // Without compression the page bytes are the data as-is. Bound the
-    // in-memory size by the bytes actually read so a corrupt page cannot make
-    // downstream reads run past the buffer. The old decompressData() path
-    // enforced this via SeekableInputStream::readFully.
-    VELOX_CHECK_LE(
-        uncompressedPageSize,
-        compressedPageSize,
-        "Uncompressed page size {} exceeds compressed page size {} for an uncompressed page (corrupt data page?)",
-        uncompressedPageSize,
-        compressedPageSize);
+    pageData_ = readBytes(static_cast<int32_t>(compressedPageSize), pageBuffer_);
+    if (codec_ != common::CompressionKind::CompressionKind_NONE) {
+      pageData_ =
+          decompressData(pageData_, compressedPageSize, uncompressedPageSize);
+      constexpr uint32_t kCacheBytes = 4 * 1024 * 1024;
+      constexpr size_t kCachePages = 128;
+      if (row == kRepDefOnly && maxRepeat_ > 0 &&
+          codec_ == common::CompressionKind::CompressionKind_ZSTD &&
+          preloadedPages_.size() < kCachePages &&
+          decompressedData_->capacity() <= kCacheBytes - preloadedPageBytes_) {
+        preloadedPageBytes_ += decompressedData_->capacity();
+        preloadedPages_.emplace_back(pageDataStart_, decompressedData_);
+      }
+    } else {
+      // Without compression the page bytes are the data as-is. Bound the
+      // decoder by the actual input buffer size.
+      VELOX_CHECK_LE(
+          uncompressedPageSize,
+          compressedPageSize,
+          "Uncompressed page size {} exceeds compressed page size {} for an uncompressed page (corrupt data page?)",
+          uncompressedPageSize,
+          compressedPageSize);
+    }
   }
   auto pageEnd = pageData_ + uncompressedPageSize;
   auto remainingBytes = uncompressedPageSize;

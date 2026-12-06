@@ -132,6 +132,31 @@ std::string HiveColumnHandle::toStringFields() const {
   return out.str();
 }
 
+ColumnHandlePtr HiveColumnHandle::withRequiredSubfields(
+    const std::vector<common::Subfield>& subfields) const {
+  if (typeid(*this) != typeid(HiveColumnHandle) ||
+      columnType() != ColumnType::kRegular || !requiredSubfields().empty() ||
+      !extractions().empty() || postProcessor() || *dataType() != *hiveType()) {
+    return nullptr;
+  }
+
+  std::vector<common::Subfield> paths;
+  paths.reserve(subfields.size());
+  for (const auto& subfield : subfields) {
+    paths.push_back(subfield.clone());
+  }
+  return std::make_shared<HiveColumnHandle>(
+      name(),
+      columnType(),
+      dataType(),
+      hiveType(),
+      std::move(paths),
+      ColumnParseParameters{
+          isPartitionDateValueDaysSinceEpoch()
+              ? ColumnParseParameters::kDaysSinceEpoch
+              : ColumnParseParameters::kISO8601});
+}
+
 std::string HiveColumnHandle::toString() const {
   return fmt::format(
       "HiveColumnHandle [name: {}, {}]", name(), toStringFields());
