@@ -144,6 +144,50 @@ VectorStream::VectorStream(
   initializeFlatStream(vector, initialNumRows);
 }
 
+void VectorStream::appendFlatStringRanges(
+    const StringView* values,
+    const uint64_t* rawNulls,
+    folly::Range<const IndexRange*> ranges) {
+  constexpr int32_t kBatchSize = 64;
+  int32_t offsets[kBatchSize];
+  int32_t count = 0;
+  int32_t nonNullCount = 0;
+  uint64_t valid = 0;
+  auto flushOffsets = [&] {
+    if (rawNulls == nullptr) {
+      appendNonNull(count);
+    } else {
+      appendNulls(&valid, 0, count, nonNullCount);
+    }
+    lengths_.append<int32_t>(folly::Range<const int32_t*>(offsets, count));
+    count = 0;
+    nonNullCount = 0;
+    valid = 0;
+  };
+
+  for (const auto& range : ranges) {
+    const auto end = range.begin + range.size;
+    for (auto row = range.begin; row < end; ++row) {
+      if (rawNulls == nullptr || !bits::isBitNull(rawNulls, row)) {
+        const auto& value = values[row];
+        totalLength_ += value.size();
+        values_.appendStringView(value);
+        if (rawNulls != nullptr) {
+          valid |= uint64_t{1} << count;
+          ++nonNullCount;
+        }
+      }
+      offsets[count++] = totalLength_;
+      if (count == kBatchSize) {
+        flushOffsets();
+      }
+    }
+  }
+  if (count > 0) {
+    flushOffsets();
+  }
+}
+
 void VectorStream::appendNulls(
     const uint64_t* nulls,
     int32_t begin,

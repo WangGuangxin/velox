@@ -160,6 +160,9 @@ class Unnest : public Operator {
 
   std::vector<DecodedVector> unnestDecoded_;
 
+  // Starting element when input rows map to a contiguous singleton slice.
+  std::optional<vector_size_t> singletonElementOffset_;
+
   BufferPtr maxSizes_;
   vector_size_t* rawMaxSizes_{nullptr};
 

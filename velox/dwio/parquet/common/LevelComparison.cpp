@@ -20,6 +20,10 @@
 
 #include <limits>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "folly/lang/Bits.h"
 
 namespace facebook::velox::parquet {
@@ -39,8 +43,26 @@ LevelsToBitmap(const int16_t* levels, int64_t numLevels, Predicate predicate) {
 
 uint64_t
 GreaterThanBitmap(const int16_t* levels, int64_t numLevels, int16_t rhs) {
+#if defined(__aarch64__)
+  // Each successful comparison contributes its lane's bit weight. Pack
+  // eight levels at a time and handle the remainder without overreading.
+  const uint16x8_t weights{1, 2, 4, 8, 16, 32, 64, 128};
+  const auto threshold = vdupq_n_s16(rhs);
+  uint64_t mask = 0;
+  int64_t offset = 0;
+  for (; offset + 8 <= numLevels; offset += 8) {
+    const auto selected = vcgtq_s16(vld1q_s16(levels + offset), threshold);
+    const auto packed = vaddvq_u16(vandq_u16(selected, weights));
+    mask |= static_cast<uint64_t>(packed) << offset;
+  }
+  for (; offset < numLevels; ++offset) {
+    mask |= static_cast<uint64_t>(levels[offset] > rhs) << offset;
+  }
+  return folly::Endian::little(mask);
+#else
   return LevelsToBitmap(
       levels, numLevels, [rhs](int16_t value) { return value > rhs; });
+#endif
 }
 
 MinMax FindMinMax(const int16_t* levels, int64_t numLevels) {

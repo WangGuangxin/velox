@@ -110,6 +110,29 @@ void Unnest::addInput(RowVectorPtr input) {
 
   const auto size = input_->size();
 
+  // A single flat array of non-null singleton lists can reuse both the
+  // replicated inputs and a contiguous slice of the element vector.
+  if (size > 0 && size <= maxOutputSize_ && !withOrdinality_ && !withMarker_ &&
+      unnestChannels_.size() == 1) {
+    const auto& child = input_->childAt(unnestChannels_.front());
+    if (child->encoding() == VectorEncoding::Simple::ARRAY &&
+        !child->mayHaveNulls()) {
+      const auto* array = child->as<ArrayVector>();
+      const auto* offsets = array->rawOffsets();
+      const auto* sizes = array->rawSizes();
+      const auto first = offsets[0];
+      bool contiguous = first >= 0 && first <= array->elements()->size() &&
+          size <= array->elements()->size() - first;
+      for (vector_size_t row = 0; contiguous && row < size; ++row) {
+        contiguous = sizes[row] == 1 && offsets[row] == first + row;
+      }
+      if (contiguous) {
+        singletonElementOffset_ = first;
+        return;
+      }
+    }
+  }
+
   // The max number of elements at each row across all unnested columns.
   maxSizes_ = allocateSizes(size, pool());
   rawMaxSizes_ = maxSizes_->asMutable<vector_size_t>();
@@ -165,6 +188,26 @@ RowVectorPtr Unnest::getOutput() {
 
   const auto numInputRows = input_->size();
   VELOX_DCHECK_LT(nextInputRow_, numInputRows);
+  if (singletonElementOffset_.has_value()) {
+    std::vector<VectorPtr> outputs(outputType_->size());
+    for (const auto& projection : identityProjections_) {
+      outputs[projection.outputChannel] =
+          input_->childAt(projection.inputChannel);
+    }
+    if (!unnestOutputColumns_.empty()) {
+      const auto* array =
+          input_->childAt(unnestChannels_.front())->as<ArrayVector>();
+      const auto& elements = array->elements();
+      outputs[identityProjections_.size()] = elements->size() == numInputRows
+          ? elements
+          : elements->slice(singletonElementOffset_.value(), numInputRows);
+    }
+    auto output = std::make_shared<RowVector>(
+        pool(), outputType_, nullptr, numInputRows, std::move(outputs));
+    finishInput();
+    debugCheckOutput(output);
+    return output;
+  }
 
   // Limit the number of input rows to keep output batch size within
   // 'maxOutputSize_'. When the output size is 'maxOutputSize_', the
@@ -196,6 +239,7 @@ RowVectorPtr Unnest::getOutput() {
 }
 
 void Unnest::finishInput() {
+  singletonElementOffset_.reset();
   input_ = nullptr;
   nextInputRow_ = 0;
   firstInnerRowStart_ = 0;

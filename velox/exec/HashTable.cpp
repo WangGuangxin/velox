@@ -464,7 +464,73 @@ void populateNormalizedKeys(HashLookup& lookup, int8_t sizeBits) {
     hashes[row] = mixNormalizedKey(hash, sizeBits);
   }
 }
+// Sample across the batch to keep the regular probe path for distinct keys.
+bool hasRepeatedDenseKeys(const HashLookup& lookup) {
+  const auto count = lookup.rows.size();
+  constexpr int32_t kSamples = 8;
+  if (count < 256 || lookup.rows[0] != 0 ||
+      lookup.rows.back() != count - 1) {
+    return false;
+  }
+  int32_t repeats = 0;
+  for (int32_t i = 0; i < kSamples; ++i) {
+    const auto row = (2 * i + 1) * (count / (2 * kSamples));
+    repeats += lookup.hashes[row] == lookup.hashes[row - 1];
+  }
+  return repeats >= 6;
+}
 } // namespace
+
+template <bool ignoreNullKeys>
+template <bool isJoin>
+FOLLY_NOINLINE void HashTable<ignoreNullKeys>::probeRepeatedNormalizedKeys(
+    HashLookup& lookup) {
+  const int32_t count = lookup.rows.size();
+  lookup.normalizedKeys.resize(count);
+  auto* keys = lookup.normalizedKeys.data();
+  auto* hashes = lookup.hashes.data();
+  auto** hits = lookup.hits.data();
+  std::copy_n(hashes, count, keys);
+
+  constexpr int32_t kKeyOffset =
+      -static_cast<int32_t>(sizeof(normalized_key_t));
+  ProbeState states[kPrefetchSize];
+  int32_t runEnds[kPrefetchSize];
+  int32_t begin = 0;
+  while (begin < count) {
+    int32_t numStates = 0;
+    while (numStates < kPrefetchSize && begin < count) {
+      const auto key = keys[begin];
+      auto end = begin + 1;
+      while (end < count && keys[end] == key) {
+        ++end;
+      }
+      const auto hash = mixNormalizedKey(key, sizeBits_);
+      std::fill(hashes + begin, hashes + end, hash);
+      states[numStates].preProbe(*this, hash, begin);
+      runEnds[numStates++] = end;
+      begin = end;
+    }
+
+    constexpr auto operation = isJoin ? ProbeState::Operation::kProbe
+                                      : ProbeState::Operation::kInsert;
+    for (int32_t i = 0; i < numStates; ++i) {
+      states[i].template firstProbe<operation>(*this, kKeyOffset);
+    }
+    const auto numDistinctBefore = numDistinct_;
+    for (int32_t i = 0; i < numStates; ++i) {
+      auto& state = states[i];
+      const auto row = state.row();
+      if constexpr (isJoin) {
+        hits[row] = state.joinNormalizedKeyFullProbe(*this, keys);
+      } else {
+        fullProbe<false, true>(
+            lookup, state, numDistinct_ != numDistinctBefore);
+      }
+      std::fill(hits + row + 1, hits + runEnds[i], hits[row]);
+    }
+  }
+}
 
 template <bool ignoreNullKeys>
 void HashTable<ignoreNullKeys>::groupProbe(
@@ -480,6 +546,10 @@ void HashTable<ignoreNullKeys>::groupProbe(
   // because the size of the table affects the mixing.
   checkSize(lookup.rows.size(), false, spillInputStartPartitionBit);
   if (hashMode_ == HashMode::kNormalizedKey) {
+    if (hasRepeatedDenseKeys(lookup)) {
+      probeRepeatedNormalizedKeys<false>(lookup);
+      return;
+    }
     populateNormalizedKeys(lookup, sizeBits_);
     groupProbeWithPrefetch<true>(lookup);
     return;
@@ -584,6 +654,10 @@ void HashTable<ignoreNullKeys>::joinProbe(HashLookup& lookup) {
     return;
   }
   if (hashMode_ == HashMode::kNormalizedKey) {
+    if (hasRepeatedDenseKeys(lookup)) {
+      probeRepeatedNormalizedKeys<true>(lookup);
+      return;
+    }
     populateNormalizedKeys(lookup, sizeBits_);
     joinNormalizedKeyProbe(lookup);
     return;

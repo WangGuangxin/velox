@@ -118,6 +118,31 @@ BlockingReason fromStateToBlockingReason(ProbeOperatorState state) {
   }
 }
 
+// Recognize Spark's null-propagating BIGINT inequality. The direct probe
+// handles only top-level fields, with one input field on each side of the join.
+bool isBigintNotEqualFilter(const core::TypedExprPtr& filter) {
+  const auto* negation = dynamic_cast<const core::CallTypedExpr*>(filter.get());
+  if (negation == nullptr || negation->name() != "not" ||
+      negation->inputs().size() != 1) {
+    return false;
+  }
+  const auto* equality = dynamic_cast<const core::CallTypedExpr*>(
+      negation->inputs()[0].get());
+  if (equality == nullptr || equality->name() != "equalto" ||
+      equality->inputs().size() != 2) {
+    return false;
+  }
+  return std::all_of(
+      equality->inputs().begin(),
+      equality->inputs().end(),
+      [](const auto& arg) {
+        const auto* field =
+            dynamic_cast<const core::FieldAccessTypedExpr*>(arg.get());
+        return field != nullptr && field->isInputColumn() &&
+            field->type()->kind() == TypeKind::BIGINT;
+      });
+}
+
 template <typename T>
 T* initBuffer(BufferPtr& buffer, vector_size_t size, memory::MemoryPool* pool) {
   VELOX_CHECK(!buffer || buffer->isMutable());
@@ -1261,6 +1286,63 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
 
   const bool emptyBuildSide = (table_->numDistinct() == 0);
 
+  // A semi or anti probe against a direct inequality needs at most one
+  // passing build row. Avoid materializing the candidate pairs and running the
+  // general expression evaluator for every member of a duplicate chain.
+  if (!toSpillOutput && !emptyBuildSide && !nullAware_ && !nullAsValue_ &&
+      (isLeftSemiFilterJoin(joinType_) || isAntiJoin(joinType_)) &&
+      filterInputProjections_.size() == 1 &&
+      filterTableProjections_.size() == 1 &&
+      isBigintNotEqualFilter(joinNode_->filter())) {
+    const auto probeChannel = filterInputProjections_[0].inputChannel;
+    const auto& probeColumn = input_->childAt(probeChannel);
+    // Leave lazy materialization and its spill/reclaim handling to the
+    // general path, where the operator can suspend and resume its iterator.
+    if (!isLazyNotLoaded(*probeColumn) && resultIter_->lastRowIndex == 0) {
+      outputTableRowsCapacity_ = inputSize;
+      auto mapping =
+          initializeRowNumberMapping(outputRowMapping_, inputSize, pool());
+      initBuffer<char*>(outputTableRows_, inputSize, pool());
+      const auto buildColumn = table_->rows()->columnAt(
+          filterTableProjections_[0].inputChannel);
+      const auto nextOffset =
+          table_->hasDuplicateKeys() ? table_->rows()->nextOffset() : 0;
+      const bool anti = isAntiJoin(joinType_);
+      DecodedVector values(*probeColumn, activeRows_);
+      vector_size_t numPassed = 0;
+      for (vector_size_t row = 0; row < inputSize; ++row) {
+        bool found = false;
+        if (activeRows_.isValid(row) && lookup_->hits[row] != nullptr &&
+            !values.isNullAt(row)) {
+          const auto value = values.valueAt<int64_t>(row);
+          for (const char* hit = lookup_->hits[row]; hit != nullptr;) {
+            if (!RowContainer::isNullAt(hit, buildColumn) &&
+                value != folly::loadUnaligned<int64_t>(
+                             hit + buildColumn.offset())) {
+              found = true;
+              break;
+            }
+            hit = nextOffset == 0
+                ? nullptr
+                : folly::loadUnaligned<const char*>(hit + nextOffset);
+          }
+        }
+        if (found != anti) {
+          mapping[numPassed++] = row;
+        }
+      }
+      addRuntimeStat("bigintNotEqualProbeRows", RuntimeCounter(inputSize));
+      if (numPassed == 0) {
+        input_ = nullptr;
+        return nullptr;
+      }
+      resultIter_->lastRowIndex = resultIter_->rows->size();
+      fillOutput(numPassed);
+      input_ = nullptr;
+      return output_;
+    }
+  }
+
   if (isRightSemiFilterJoinNoFilter) {
     processRightSemiNoFilter(emptyBuildSide);
     return nullptr;
@@ -1322,6 +1404,14 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
             mapping[numOut] = i;
             ++numOut;
           }
+        }
+      }
+    } else if (isLeftSemiFilterJoin(joinType_) && !filter_) {
+      // Each probe row is emitted at most once. The first hash hit is
+      // sufficient when there is no residual filter.
+      for (auto row : lookup_->rows) {
+        if (lookup_->hits[row] != nullptr) {
+          mapping[numOut++] = row;
         }
       }
     } else if (isCountingAntiJoin(joinType_)) {
