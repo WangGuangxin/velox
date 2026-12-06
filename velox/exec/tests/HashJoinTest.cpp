@@ -15,6 +15,7 @@
  */
 
 #include <functional>
+#include <limits>
 
 #include <re2/re2.h>
 
@@ -613,6 +614,53 @@ TEST_P(MultiThreadedHashJoinTest, filter) {
       .referenceQuery(
           "SELECT t_k0, t_data, u_k0, u_data FROM t, u WHERE t_k0 = u_k0 AND ((t_k0 % 100) + (u_k0 % 100)) % 40 < 20")
       .run();
+}
+
+TEST_P(HashJoinTest, integralRangeBoundRejectsImpossibleMatches) {
+  const auto test = [&]<typename T>() {
+    constexpr auto min = std::numeric_limits<T>::min();
+    constexpr auto max = std::numeric_limits<T>::max();
+    auto probe = makeRowVector(
+        {"t0", "t1"},
+        {makeFlatVector<int32_t>({1, 1, 1, 1, 1, 1, 1, 1}),
+         makeNullableFlatVector<T>({std::nullopt, min, 1, 2, 3, 4, 5, max})});
+    auto build = makeRowVector(
+        {"u0", "u1"},
+        {makeFlatVector<int32_t>({1, 1, 1}),
+         makeNullableFlatVector<T>({2, 4, std::nullopt})});
+    const auto lessThan = makeRowVector(
+        {"t1", "u1"},
+        {makeFlatVector<T>({min, min, 1, 1, 2, 3}),
+         makeFlatVector<T>({2, 4, 2, 4, 4, 4})});
+    const auto greaterThan = makeRowVector(
+        {"t1", "u1"},
+        {makeFlatVector<T>({3, 4, 5, 5, max, max}),
+         makeFlatVector<T>({2, 2, 2, 4, 2, 4})});
+    for (const auto& [filter, expected] :
+         {std::pair{"t1 < u1", lessThan},
+          std::pair{"u1 > t1", lessThan},
+          std::pair{"t1 > u1", greaterThan},
+          std::pair{"u1 < t1", greaterThan}}) {
+      SCOPED_TRACE(filter);
+      PlanBuilder builder;
+      auto plan = builder.newPlan()
+                      .values(probe)
+                      .hashJoin(
+                          {"t0"},
+                          {"u0"},
+                          builder.newPlan().values(build).planNode(),
+                          filter,
+                          {"t1", "u1"})
+                      .planNode();
+      auto task = AssertQueryBuilder(plan).assertResults(expected);
+      EXPECT_EQ(
+          4,
+          getOperatorRuntimeStats(task, 1, "integralRangeRejectedProbeRows")
+              .sum);
+    }
+  };
+  test.operator()<int32_t>();
+  test.operator()<int64_t>();
 }
 
 // Regression test for a JoinFuzzer-found bug where HashProbe::evalFilter

@@ -2225,12 +2225,29 @@ int32_t HashTable<ignoreNullKeys>::listJoinResultsInterleaved(
 
     const int32_t numActive = walker.numActive;
     const int32_t slotHead = walker.slotHead;
-    for (int32_t i = slotHead; i < numActive; ++i) {
+    const auto headRow = walker.slotProbeRows[slotHead];
+    bool canAdvanceOtherChains = false;
+    for (int32_t i = slotHead + 1; i < numActive; ++i) {
       char* cursor = walker.slotCursors[i];
-      if (cursor != nullptr &&
-          (i == slotHead || walker.bufferLength[i] < kAheadWindow)) {
+      if (cursor != nullptr && walker.bufferLength[i] < kAheadWindow) {
         __builtin_prefetch(cursor + nextOffset_);
+        canAdvanceOtherChains = true;
       }
+    }
+
+    if (!canAdvanceOtherChains) {
+      // The other chains cannot advance until the head is drained. Walk the
+      // rest of this chain without rescanning full or empty lookahead slots.
+      do {
+        auto* next = nextRow(headCursor);
+        if (!emit(headRow, headCursor)) {
+          walker.slotCursors[slotHead] = next;
+          return numOut;
+        }
+        headCursor = next;
+      } while (headCursor != nullptr);
+      walker.slotCursors[slotHead] = nullptr;
+      continue;
     }
 
     for (int32_t i = slotHead + 1; i < numActive; ++i) {
@@ -2242,7 +2259,6 @@ int32_t HashTable<ignoreNullKeys>::listJoinResultsInterleaved(
       walker.slotCursors[i] = nextRow(cursor);
     }
 
-    const auto headRow = walker.slotProbeRows[slotHead];
     walker.slotCursors[slotHead] = nextRow(headCursor);
     if (!emit(headRow, headCursor)) {
       return numOut;

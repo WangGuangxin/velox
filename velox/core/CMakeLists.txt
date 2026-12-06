@@ -30,6 +30,7 @@ velox_add_library(
   SimpleFunctionMetadata.cpp
   TableWriteTraits.cpp
   HEADERS
+  ContainerMetadata.h
   CoreTypeSystem.h
   ExprCompilationContext.h
   Expressions.h

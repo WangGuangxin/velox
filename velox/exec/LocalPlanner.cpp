@@ -16,7 +16,9 @@
 #include "velox/exec/LocalPlanner.h"
 
 #include <folly/Conv.h>
+#include <optional>
 
+#include "velox/core/ContainerMetadata.h"
 #include "velox/core/PlanFragment.h"
 #include "velox/exec/ArrowStream.h"
 #include "velox/exec/AssignUniqueId.h"
@@ -69,6 +71,7 @@
 #include "velox/exec/VectorSearchJoinProbe.h"
 #endif
 #include "velox/exec/Window.h"
+#include "velox/type/Subfield.h"
 
 namespace facebook::velox::exec {
 
@@ -358,6 +361,205 @@ void plan(
   currentPlanNodes->push_back(planNode);
 }
 
+// Track an array scan column and rows obtained by unnesting it. A use of
+// either value as a whole prevents pruning. Computed expressions are inspected
+// where evaluated, including filters and project expressions later dropped.
+enum class UnnestValue { kArray, kElement };
+using UnnestAliases = folly::F14FastMap<std::string_view, UnnestValue>;
+
+const core::FieldAccessTypedExpr* inputField(const core::ITypedExpr& expr) {
+  const auto* field = dynamic_cast<const core::FieldAccessTypedExpr*>(&expr);
+  return field && field->isInputColumn() ? field : nullptr;
+}
+
+std::optional<UnnestValue> unnestAlias(
+    const core::ITypedExpr& expr,
+    const UnnestAliases& aliases) {
+  if (auto* field = inputField(expr)) {
+    if (auto it = aliases.find(field->name()); it != aliases.end()) {
+      return it->second;
+    }
+  }
+  return std::nullopt;
+}
+
+bool recordUnnestFields(
+    const core::ITypedExpr& expr,
+    const UnnestAliases& aliases,
+    folly::F14FastSet<std::string>& requiredFields) {
+  if (inputField(expr)) {
+    return !unnestAlias(expr, aliases);
+  }
+  if (expr.isInputKind()) {
+    return false;
+  }
+
+  if (expr.inputs().size() == 1 &&
+      unnestAlias(*expr.inputs()[0], aliases) == UnnestValue::kElement) {
+    if (auto* deref = dynamic_cast<const core::DereferenceTypedExpr*>(&expr)) {
+      requiredFields.insert(deref->name());
+      return true;
+    }
+    if (auto* field = dynamic_cast<const core::FieldAccessTypedExpr*>(&expr)) {
+      requiredFields.insert(field->name());
+      return true;
+    }
+  }
+
+  if (auto* input = core::containerMetadataInput(expr)) {
+    if (unnestAlias(*input, aliases)) {
+      return true;
+    }
+  }
+
+  return std::all_of(
+      expr.inputs().begin(), expr.inputs().end(), [&](const auto& input) {
+        return recordUnnestFields(*input, aliases, requiredFields);
+      });
+}
+
+std::optional<folly::F14FastSet<std::string>> unnestFields(
+    const std::vector<core::PlanNodePtr>& nodes,
+    std::string_view column) {
+  UnnestAliases aliases{{column, UnnestValue::kArray}};
+  folly::F14FastSet<std::string> requiredFields;
+  for (size_t i = 1; i < nodes.size() && !aliases.empty(); ++i) {
+    const auto& node = nodes[i];
+    if (node->sources().size() != 1 || node->sources()[0] != nodes[i - 1]) {
+      return {};
+    }
+    const auto& names = node->outputType()->names();
+    const folly::F14FastSet<std::string_view> uniqueNames(
+        names.begin(), names.end());
+    if (uniqueNames.size() != names.size()) {
+      return {};
+    }
+
+    if (const auto* filter =
+            dynamic_cast<const core::FilterNode*>(node.get())) {
+      if (!recordUnnestFields(*filter->filter(), aliases, requiredFields)) {
+        return {};
+      }
+      continue;
+    }
+
+    UnnestAliases next;
+    if (typeid(*node) == typeid(core::ProjectNode)) {
+      const auto& project = static_cast<const core::ProjectNode&>(*node);
+      for (size_t channel = 0; channel < project.projections().size();
+           ++channel) {
+        const auto& expr = *project.projections()[channel];
+        if (auto alias = unnestAlias(expr, aliases)) {
+          next.emplace(project.names()[channel], *alias);
+        } else if (!recordUnnestFields(expr, aliases, requiredFields)) {
+          return {};
+        }
+      }
+    } else if (
+        const auto* unnest =
+            dynamic_cast<const core::UnnestNode*>(node.get())) {
+      for (const auto& var : unnest->replicateVariables()) {
+        if (auto alias = unnestAlias(*var, aliases)) {
+          next.emplace(var->name(), *alias);
+        }
+      }
+      size_t nameIndex = 0;
+      for (const auto& var : unnest->unnestVariables()) {
+        const auto alias = unnestAlias(*var, aliases);
+        const auto& name = unnest->unnestNames()[nameIndex];
+        if (alias) {
+          if (alias != UnnestValue::kArray || !var->type()->isArray()) {
+            return {};
+          }
+          if (name) {
+            next.emplace(*name, UnnestValue::kElement);
+          }
+        }
+        nameIndex += var->type()->isArray() ? 1 : 2;
+      }
+    } else {
+      return {};
+    }
+    aliases = std::move(next);
+  }
+  // A value that reaches the pipeline boundary can be consumed outside it.
+  if (!aliases.empty()) {
+    return std::nullopt;
+  }
+  return requiredFields;
+}
+
+void pruneUnnestedScanFields(std::vector<core::PlanNodePtr>& nodes) {
+  if (nodes.size() < 3) {
+    return;
+  }
+  auto scan = std::dynamic_pointer_cast<const core::TableScanNode>(nodes[0]);
+  if (!scan) {
+    return;
+  }
+  const auto& type = scan->outputType();
+  const auto& names = type->names();
+  const folly::F14FastSet<std::string_view> uniqueNames(
+      names.begin(), names.end());
+  if (uniqueNames.size() != names.size()) {
+    return;
+  }
+
+  std::optional<connector::ColumnHandleMap> assignments;
+  for (column_index_t i = 0; i < type->size(); ++i) {
+    const auto& columnType = type->childAt(i);
+    if (!columnType->isArray() || !columnType->childAt(0)->isRow()) {
+      continue;
+    }
+    const auto& elementType = columnType->childAt(0)->asRow();
+    auto fields = unnestFields(nodes, names[i]);
+    if (!fields || fields->size() >= elementType.size()) {
+      continue;
+    }
+
+    // If the consumer only uses cardinality or nullness, one leaf is
+    // sufficient to preserve the array's repetition and definition levels.
+    if (fields->empty()) {
+      auto leaf = std::find_if(
+          elementType.children().begin(),
+          elementType.children().end(),
+          [](const auto& type) {
+            return type->isPrimitiveType() && type->isFixedWidth();
+          });
+      if (leaf == elementType.children().end()) {
+        continue;
+      }
+      fields->insert(elementType.nameOf(leaf - elementType.children().begin()));
+    }
+
+    const auto* handle = scan->assignments().at(names[i]).get();
+    std::vector<common::Subfield> subfields;
+    for (const auto& field : elementType.names()) {
+      if (fields->contains(field)) {
+        std::vector<std::unique_ptr<common::Subfield::PathElement>> path;
+        path.push_back(
+            std::make_unique<common::Subfield::NestedField>(handle->name()));
+        path.push_back(std::make_unique<common::Subfield::AllSubscripts>());
+        path.push_back(std::make_unique<common::Subfield::NestedField>(field));
+        subfields.emplace_back(std::move(path));
+      }
+    }
+    if (subfields.size() != fields->size()) {
+      continue;
+    }
+    if (auto pruned = handle->withRequiredSubfields(subfields)) {
+      if (!assignments) {
+        assignments = scan->assignments();
+      }
+      assignments->at(names[i]) = std::move(pruned);
+    }
+  }
+  if (assignments) {
+    nodes[0] = std::make_shared<core::TableScanNode>(
+        scan->id(), scan->outputType(), scan->tableHandle(), *assignments);
+  }
+}
+
 // Sometimes consumer limits the number of drivers its producer can run.
 uint32_t maxDriversForConsumer(const core::PlanNodePtr& node) {
   if (std::dynamic_pointer_cast<const core::MergeJoinNode>(node)) {
@@ -441,6 +643,7 @@ void LocalPlanner::plan(
 
   // Determine number of drivers for each pipeline.
   for (auto& factory : *driverFactories) {
+    detail::pruneUnnestedScanFields(factory->planNodes);
     factory->maxDrivers = detail::maxDrivers(*factory, queryConfig);
     factory->numDrivers = std::min(factory->maxDrivers, maxDrivers);
 

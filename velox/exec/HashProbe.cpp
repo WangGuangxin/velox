@@ -15,6 +15,11 @@
  */
 
 #include "velox/exec/HashProbe.h"
+
+#include <array>
+#include <limits>
+#include <optional>
+
 #include <folly/ScopeGuard.h>
 #include "velox/common/base/Counters.h"
 #include "velox/common/base/StatsReporter.h"
@@ -116,6 +121,36 @@ BlockingReason fromStateToBlockingReason(ProbeOperatorState state) {
     default:
       VELOX_UNREACHABLE("Unexpected state: ", probeOperatorStateName(state));
   }
+}
+
+// Recognize Spark's null-propagating integral inequality. The direct probe
+// handles only top-level fields, with one input field on each side of the join.
+std::optional<TypeKind> integralNotEqualType(const core::TypedExprPtr& filter) {
+  const auto* negation = dynamic_cast<const core::CallTypedExpr*>(filter.get());
+  if (negation == nullptr || negation->name() != "not" ||
+      negation->inputs().size() != 1) {
+    return std::nullopt;
+  }
+  const auto* equality = dynamic_cast<const core::CallTypedExpr*>(
+      negation->inputs()[0].get());
+  if (equality == nullptr || equality->name() != "equalto" ||
+      equality->inputs().size() != 2) {
+    return std::nullopt;
+  }
+  const auto* left = dynamic_cast<const core::FieldAccessTypedExpr*>(
+      equality->inputs()[0].get());
+  const auto* right = dynamic_cast<const core::FieldAccessTypedExpr*>(
+      equality->inputs()[1].get());
+  if (!left || !right || !left->isInputColumn() || !right->isInputColumn() ||
+      left->type()->kind() != right->type()->kind() ||
+      left->type()->isShortDecimal() || right->type()->isShortDecimal()) {
+    return std::nullopt;
+  }
+  const auto kind = left->type()->kind();
+  if (kind == TypeKind::INTEGER || kind == TypeKind::BIGINT) {
+    return kind;
+  }
+  return std::nullopt;
 }
 
 template <typename T>
@@ -260,6 +295,38 @@ void HashProbe::initializeFilter(
   }
 
   filterInputType_ = ROW(std::move(names), std::move(types));
+  if (!isInnerJoin(joinType_) || filterInputProjections_.size() != 1 ||
+      filterTableProjections_.size() != 1) {
+    return;
+  }
+
+  const auto* comparison =
+      dynamic_cast<const core::CallTypedExpr*>(filter.get());
+  if (!comparison || comparison->inputs().size() != 2) {
+    return;
+  }
+  const auto& name = comparison->name();
+  const bool lessThan = name == "lt" || name == "lessthan";
+  if (!lessThan && name != "gt" && name != "greaterthan") {
+    return;
+  }
+  const auto* left = dynamic_cast<const core::FieldAccessTypedExpr*>(
+      comparison->inputs()[0].get());
+  const auto* right = dynamic_cast<const core::FieldAccessTypedExpr*>(
+      comparison->inputs()[1].get());
+  if (!left || !right || !left->isInputColumn() || !right->isInputColumn() ||
+      left->type()->kind() != right->type()->kind() ||
+      left->type()->isShortDecimal() || right->type()->isShortDecimal()) {
+    return;
+  }
+  const auto kind = left->type()->kind();
+  if (kind != TypeKind::INTEGER && kind != TypeKind::BIGINT) {
+    return;
+  }
+  const auto& probeName =
+      probeType->nameOf(filterInputProjections_[0].inputChannel);
+  probeLessThanBuild_ = (left->name() == probeName) == lessThan;
+  rangeUsesBigint_ = kind == TypeKind::BIGINT;
 }
 
 void HashProbe::maybeSetupInputSpiller(
@@ -526,6 +593,68 @@ void HashProbe::applyBloomFilterForJoinProbe() {
   }
 }
 
+void HashProbe::setIntegralRangeBound() {
+  integralRangeBound_.reset();
+  if (!probeLessThanBuild_.has_value() || !table_->hasDuplicateKeys()) {
+    return;
+  }
+  const auto buildColumn = table_->rows()->columnAt(
+      filterTableProjections_[0].inputChannel);
+  const auto probeLessThanBuild = *probeLessThanBuild_;
+  BaseHashTable::RowsIterator iterator;
+  std::array<char*, kBatchSize> rows;
+  while (const auto count = table_->listRows(
+             &iterator,
+             RowContainer::ProbedFilter::kAll,
+             rows,
+             std::numeric_limits<uint64_t>::max())) {
+    for (int32_t i = 0; i < count; ++i) {
+      if (RowContainer::isNullAt(rows[i], buildColumn)) {
+        continue;
+      }
+      const auto* address = rows[i] + buildColumn.offset();
+      const int64_t value = rangeUsesBigint_
+          ? folly::loadUnaligned<int64_t>(address)
+          : folly::loadUnaligned<int32_t>(address);
+      if (!integralRangeBound_ ||
+          (probeLessThanBuild ? value > *integralRangeBound_
+                              : value < *integralRangeBound_)) {
+        integralRangeBound_ = value;
+      }
+    }
+  }
+}
+
+void HashProbe::applyIntegralRangeBound() {
+  if (!integralRangeBound_ || !activeRows_.hasSelections()) {
+    return;
+  }
+  const auto& probe = input_->childAt(filterInputProjections_[0].inputChannel);
+  if (isLazyNotLoaded(*probe)) {
+    return;
+  }
+  const auto bound = *integralRangeBound_;
+  const auto probeLessThanBuild = *probeLessThanBuild_;
+  const DecodedVector values(*probe, activeRows_);
+  int64_t rejected = 0;
+  activeRows_.applyToSelected([&](vector_size_t row) {
+    if (!values.isNullAt(row)) {
+      const int64_t value = rangeUsesBigint_
+          ? values.valueAt<int64_t>(row)
+          : values.valueAt<int32_t>(row);
+      if (probeLessThanBuild ? value < bound : value > bound) {
+        return;
+      }
+    }
+    activeRows_.setValid(row, false);
+    ++rejected;
+  });
+  activeRows_.updateBounds();
+  if (rejected > 0) {
+    addRuntimeStat("integralRangeRejectedProbeRows", RuntimeCounter(rejected));
+  }
+}
+
 void HashProbe::asyncWaitForHashTable() {
   checkRunning();
   VELOX_CHECK_NULL(table_);
@@ -558,6 +687,7 @@ void HashProbe::asyncWaitForHashTable() {
   initializeResultIter();
 
   VELOX_CHECK_NOT_NULL(table_);
+  setIntegralRangeBound();
 
   maybeSetupSpillInputReader(hashBuildResult->restoredPartitionId);
   maybeSetupInputSpiller(hashBuildResult->spillPartitionIds);
@@ -873,6 +1003,7 @@ void HashProbe::addInput(RowVectorPtr input) {
 
   // Remove proven misses before probing the hash table.
   applyBloomFilterForJoinProbe();
+  applyIntegralRangeBound();
 
   table_->prepareForJoinProbe(*lookup_.get(), input_, activeRows_, false);
 
@@ -1261,6 +1392,72 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
 
   const bool emptyBuildSide = (table_->numDistinct() == 0);
 
+  // A semi or anti probe against a direct inequality needs at most one
+  // passing build row. Avoid materializing the candidate pairs and running the
+  // general expression evaluator for every member of a duplicate chain.
+  if (!toSpillOutput && !emptyBuildSide && !nullAware_ && !nullAsValue_ &&
+      (isLeftSemiFilterJoin(joinType_) || isAntiJoin(joinType_)) &&
+      filterInputProjections_.size() == 1 &&
+      filterTableProjections_.size() == 1) {
+    const auto kind = integralNotEqualType(joinNode_->filter());
+    const auto probeChannel = filterInputProjections_[0].inputChannel;
+    const auto& probeColumn = input_->childAt(probeChannel);
+    // Leave lazy materialization and its spill/reclaim handling to the
+    // general path, where the operator can suspend and resume its iterator.
+    if (kind && !isLazyNotLoaded(*probeColumn) &&
+        resultIter_->lastRowIndex == 0) {
+      outputTableRowsCapacity_ = inputSize;
+      auto mapping =
+          initializeRowNumberMapping(outputRowMapping_, inputSize, pool());
+      initBuffer<char*>(outputTableRows_, inputSize, pool());
+      const auto buildColumn = table_->rows()->columnAt(
+          filterTableProjections_[0].inputChannel);
+      const auto nextOffset =
+          table_->hasDuplicateKeys() ? table_->rows()->nextOffset() : 0;
+      const bool anti = isAntiJoin(joinType_);
+      DecodedVector values(*probeColumn, activeRows_);
+      const auto probe = [&]<typename T>() {
+        vector_size_t numPassed = 0;
+        for (vector_size_t row = 0; row < inputSize; ++row) {
+          bool found = false;
+          if (activeRows_.isValid(row) && lookup_->hits[row] != nullptr &&
+              !values.isNullAt(row)) {
+            const auto value = values.valueAt<T>(row);
+            for (const char* hit = lookup_->hits[row]; hit != nullptr;) {
+              if (!RowContainer::isNullAt(hit, buildColumn) &&
+                  value != folly::loadUnaligned<T>(hit + buildColumn.offset())) {
+                found = true;
+                break;
+              }
+              hit = nextOffset == 0
+                  ? nullptr
+                  : folly::loadUnaligned<const char*>(hit + nextOffset);
+            }
+          }
+          if (found != anti) {
+            mapping[numPassed++] = row;
+          }
+        }
+        return numPassed;
+      };
+      const auto numPassed = *kind == TypeKind::INTEGER
+          ? probe.operator()<int32_t>()
+          : probe.operator()<int64_t>();
+      addRuntimeStat(
+          *kind == TypeKind::INTEGER ? "intNotEqualProbeRows"
+                                     : "bigintNotEqualProbeRows",
+          RuntimeCounter(inputSize));
+      if (numPassed == 0) {
+        input_ = nullptr;
+        return nullptr;
+      }
+      resultIter_->lastRowIndex = resultIter_->rows->size();
+      fillOutput(numPassed);
+      input_ = nullptr;
+      return output_;
+    }
+  }
+
   if (isRightSemiFilterJoinNoFilter) {
     processRightSemiNoFilter(emptyBuildSide);
     return nullptr;
@@ -1322,6 +1519,14 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
             mapping[numOut] = i;
             ++numOut;
           }
+        }
+      }
+    } else if (isLeftSemiFilterJoin(joinType_) && !filter_) {
+      // Each probe row is emitted at most once. The first hash hit is
+      // sufficient when there is no residual filter.
+      for (auto row : lookup_->rows) {
+        if (lookup_->hits[row] != nullptr) {
+          mapping[numOut++] = row;
         }
       }
     } else if (isCountingAntiJoin(joinType_)) {
