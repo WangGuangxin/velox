@@ -534,7 +534,7 @@ TEST_F(LastAggregateTest, releasesValueOnNullIntermediate) {
         {VARCHAR()},
         VARCHAR(),
         queryConfig,
-        {});
+        /*constantInputs=*/{});
     exec::RowContainer groupRows(
         /*keyTypes=*/{},
         {exec::Accumulator{aggregate.get(), intermediate->type()}},
@@ -549,9 +549,10 @@ TEST_F(LastAggregateTest, releasesValueOnNullIntermediate) {
     auto addIntermediate = [&](const VectorPtr& input) {
       if (singleGroup) {
         aggregate->addSingleGroupIntermediateResults(
-            group, rows, {input}, false);
+            group, rows, {input}, /*mayPushdown=*/false);
       } else {
-        aggregate->addIntermediateResults(&group, rows, {input}, false);
+        aggregate->addIntermediateResults(
+            &group, rows, {input}, /*mayPushdown=*/false);
       }
     };
 
