@@ -134,23 +134,30 @@ class TDigestAggregate : public exec::Aggregate {
     DecodedVector decodedSerializedDigests;
     decodedSerializedDigests.decode(*args[0], rows);
     std::vector<int16_t> positions;
-    rows.applyToSelected([&](vector_size_t row) {
-      // Skip null serialized digests
-      if (decodedSerializedDigests.isNullAt(row)) {
-        return;
-      }
-      char* targetGroup;
-      if constexpr (kSingleGroup) {
-        targetGroup = group;
-      } else {
-        targetGroup = group[row];
-      }
-      auto tracker = trackRowSize(targetGroup);
-      auto* accumulator = getAccumulator(targetGroup);
+    auto mergeRow = [&](TDigestAccumulator* accumulator, vector_size_t row) {
       auto serialized =
           decodedSerializedDigests.valueAt<facebook::velox::StringView>(row);
       accumulator->digest.mergeDeserialized(positions, serialized.data());
-    });
+    };
+    if constexpr (kSingleGroup) {
+      auto tracker = trackRowSize(group);
+      auto* accumulator = getAccumulator(group);
+      rows.applyToSelected([&](vector_size_t row) {
+        // Skip null serialized digests
+        if (!decodedSerializedDigests.isNullAt(row)) {
+          mergeRow(accumulator, row);
+        }
+      });
+    } else {
+      rows.applyToSelected([&](vector_size_t row) {
+        // Skip null serialized digests
+        if (!decodedSerializedDigests.isNullAt(row)) {
+          auto* targetGroup = group[row];
+          auto tracker = trackRowSize(targetGroup);
+          mergeRow(getAccumulator(targetGroup), row);
+        }
+      });
+    }
   }
 
   void addSingleGroupRawInput(

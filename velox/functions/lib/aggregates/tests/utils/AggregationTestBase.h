@@ -212,9 +212,9 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
       vector_size_t rawInput2Size,
       const std::unordered_map<std::string, std::string>& config = {});
 
-  // Check that each aggregate tracks its variable-width row size. When
-  // 'incremental' is true, also check that repeated extraction returns the same
-  // values and accumulators.
+  // Checks that each aggregate tracks its variable-width row size. When
+  // 'incremental' is true, also checks that repeated extraction returns the
+  // same values and accumulators.
   void testAccumulators(
       const std::function<void(exec::test::PlanBuilder&)>& makeSource,
       const std::vector<std::string>& groupingKeys,
