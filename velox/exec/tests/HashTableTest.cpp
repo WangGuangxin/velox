@@ -1065,6 +1065,9 @@ TEST_P(HashTableTest, listJoinResultsInterleaved) {
       {1, true, std::numeric_limits<uint64_t>::max()},
       {kNumProbe / 2, true, std::numeric_limits<uint64_t>::max()},
       {64, true, 16},
+      // Stop inside the head chain just after all lookahead buffers fill.
+      {BaseHashTable::JoinResultIterator::kAheadWindow + 1, false, 1'000},
+      {64, false, (kRowsPerKey - 1) * sizeof(int64_t)},
   };
 
   // `missesFirst=true` fills exactly the first slot batch with misses;
