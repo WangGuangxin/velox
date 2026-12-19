@@ -44,6 +44,7 @@
 #include "velox/connectors/hive/HiveConnector.h"
 #include "velox/connectors/hive/HiveDataSource.h"
 #include "velox/connectors/hive/HivePartitionFunction.h"
+#include "velox/core/PlanFragment.h"
 #include "velox/dwio/common/Statistics.h"
 #include "velox/dwio/common/UnitLoader.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
@@ -52,6 +53,7 @@
 #include "velox/exec/Cursor.h"
 #include "velox/exec/DriverStats.h"
 #include "velox/exec/Exchange.h"
+#include "velox/exec/LocalPlanner.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/TableScan.h"
 #include "velox/exec/TableScanStatNames.h"
@@ -1183,6 +1185,95 @@ TEST_F(TableScanTest, subfieldPruningMapType) {
           inputVector->mapValues().get(), offset_output, offset_input));
     }
   }
+}
+
+TEST_F(TableScanTest, pruneUnnestedRowFields) {
+  auto elements = makeRowVector(
+      {"a", "b", "c"},
+      {makeFlatVector<int64_t>({10, 20, 30}),
+       makeFlatVector<int32_t>({1, 0, 1}),
+       makeFlatVector<int32_t>({0, 5, 6})});
+  auto items = makeArrayVector({0, 2}, elements);
+  auto data = makeRowVector({"items"}, {items});
+  auto file = writeToFile(data);
+
+  const auto scanFields = [](const PlanNodePtr& plan) {
+    std::vector<std::unique_ptr<DriverFactory>> factories;
+    LocalPlanner::plan(
+        PlanFragment{plan}, nullptr, &factories, QueryConfig({}), 1);
+    const auto& scan = static_cast<const TableScanNode&>(
+        *factories.front()->planNodes.front());
+    const auto* column =
+        scan.assignments().at("items")->asChecked<HiveColumnHandle>();
+    std::vector<std::string> fields;
+    for (const auto& path : column->requiredSubfields()) {
+      fields.push_back(path.toString());
+    }
+    return fields;
+  };
+
+  const auto makePlan = [&](const std::string& projection, bool complete) {
+    return PlanBuilder()
+        .startTableScan()
+        .outputType(data->rowType())
+        .requiredSubfieldsComplete(complete)
+        .endTableScan()
+        .project({"items as arr"})
+        .filter("cardinality(arr) > 0")
+        .unnest({}, {"arr"}, std::vector<std::optional<std::string>>{"e"})
+        .filter("e.b > 0")
+        .project({projection})
+        .planNode();
+  };
+
+  auto plan = makePlan("e.a", false);
+  EXPECT_EQ(
+      scanFields(plan), (std::vector<std::string>{"items[*].a", "items[*].b"}));
+  AssertQueryBuilder(plan)
+      .split(makeHiveConnectorSplit(file))
+      .assertResults(makeRowVector({makeFlatVector<int64_t>({10, 30})}));
+
+  // An escaping element needs all fields. Respect a caller-owned projection.
+  EXPECT_TRUE(scanFields(makePlan("e", false)).empty());
+  EXPECT_TRUE(scanFields(makePlan("e.a", true)).empty());
+
+  // A residual predicate reading an element must still see fields that
+  // are unused by the unnest consumer.
+  auto filtered =
+      PlanBuilder()
+          .tableScan(data->rowType(), {}, "element_at(items, 1).c > 0")
+          .unnest({}, {"items"}, std::vector<std::optional<std::string>>{"e"})
+          .project({"e.a"})
+          .planNode();
+  AssertQueryBuilder(filtered)
+      .split(makeHiveConnectorSplit(file))
+      .assertResults(makeRowVector({makeFlatVector<int64_t>({30})}));
+}
+
+TEST_F(TableScanTest, arrayCardinalityPreservesSubfieldProjection) {
+  auto elements = makeRowVector(
+      {"a", "b"},
+      {makeFlatVector<int64_t>({1, 2, 3}), makeFlatVector<int64_t>({4, 5, 6})});
+  auto items = makeArrayVector({0, 2}, elements);
+  auto data = makeRowVector({"items"}, {items});
+  auto file = writeToFile(data);
+  auto plan =
+      PlanBuilder()
+          .startTableScan()
+          .outputType(data->rowType())
+          .assignments(
+              {{"items",
+                makeColumnHandle("items", items->type(), {"items[*].a"})}})
+          .remainingFilter("cardinality(items) > 1")
+          .endTableScan()
+          .planNode();
+  auto expected = makeRowVector(
+      {"a", "b"},
+      {makeFlatVector<int64_t>({1, 2}), makeNullConstant(TypeKind::BIGINT, 2)});
+  AssertQueryBuilder(plan)
+      .split(makeHiveConnectorSplit(file))
+      .assertResults(
+          makeRowVector({"items"}, {makeArrayVector({0}, expected)}));
 }
 
 TEST_F(TableScanTest, subfieldPruningArrayType) {
