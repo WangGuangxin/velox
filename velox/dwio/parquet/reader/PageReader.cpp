@@ -344,31 +344,43 @@ void PageReader::prepareDataPageV1(const PageHeader& pageHeader, int64_t row) {
   const uint32_t uncompressedPageSize = checkedPageSize(
       *pageHeader.uncompressed_page_size(), "uncompressed page size");
   setPageRowInfo(row == kRepDefOnly);
-  if (row != kRepDefOnly && numRowsInPage_ != kRowsUnknown &&
-      numRowsInPage_ + rowOfPage_ <= row) {
-    dwio::common::skipBytes(
-        static_cast<int32_t>(compressedPageSize),
-        inputStream_.get(),
-        bufferStart_,
-        bufferEnd_);
-
-    return;
+  // Use the same data page index as numLeavesInPage_, including any V2
+  // pages interspersed with V1 pages. Release skipped pages immediately.
+  BufferPtr preloaded;
+  if (pageIndex_ >= 0 && pageIndex_ < preloadedPages_.size()) {
+    preloaded = std::move(preloadedPages_[pageIndex_]);
   }
-  pageData_ = readBytes(static_cast<int32_t>(compressedPageSize), pageBuffer_);
-  if (codec_ != common::CompressionKind::CompressionKind_NONE) {
-    pageData_ =
-        decompressData(pageData_, compressedPageSize, uncompressedPageSize);
+  const bool skip = row != kRepDefOnly && numRowsInPage_ != kRowsUnknown &&
+      numRowsInPage_ + rowOfPage_ <= row;
+  if (skip || preloaded) {
+    skipBytes(compressedPageSize, inputStream_.get(), bufferStart_, bufferEnd_);
+    if (skip) {
+      return;
+    }
+    VELOX_CHECK_LE(uncompressedPageSize, preloaded->capacity());
+    decompressedData_ = std::move(preloaded);
+    pageData_ = decompressedData_->as<char>();
+    stats_.accumulateStat(
+        ParquetRuntimeStats::kReusedPageBytesMetric, uncompressedPageSize);
   } else {
-    // Without compression the page bytes are the data as-is. Bound the
-    // in-memory size by the bytes actually read so a corrupt page cannot make
-    // downstream reads run past the buffer. The old decompressData() path
-    // enforced this via SeekableInputStream::readFully.
-    VELOX_CHECK_LE(
-        uncompressedPageSize,
-        compressedPageSize,
-        "Uncompressed page size {} exceeds compressed page size {} for an uncompressed page (corrupt data page?)",
-        uncompressedPageSize,
-        compressedPageSize);
+    pageData_ =
+        readBytes(static_cast<int32_t>(compressedPageSize), pageBuffer_);
+    if (codec_ == common::CompressionKind::CompressionKind_NONE) {
+      // Bound the decoder by the actual input buffer size.
+      VELOX_CHECK_LE(
+          uncompressedPageSize,
+          compressedPageSize,
+          "Uncompressed page size {} exceeds compressed page size {} for an uncompressed page (corrupt data page?)",
+          uncompressedPageSize,
+          compressedPageSize);
+    } else {
+      pageData_ =
+          decompressData(pageData_, compressedPageSize, uncompressedPageSize);
+      if (row == kRepDefOnly && maxRepeat_ > 0 &&
+          codec_ == common::CompressionKind::CompressionKind_ZSTD) {
+        preloadPage();
+      }
+    }
   }
   auto pageEnd = pageData_ + uncompressedPageSize;
   auto remainingBytes = uncompressedPageSize;
@@ -753,6 +765,21 @@ int32_t parquetTypeBytes(thrift::Type type) {
   }
 }
 } // namespace
+
+void PageReader::preloadPage() {
+  // Limit retained allocations per column chunk, including capacity rounded
+  // up by the memory pool. The page limit also bounds metadata for tiny pages.
+  constexpr uint32_t kMaxBytes = 4 * 1024 * 1024;
+  constexpr size_t kMaxPages = 128;
+  const auto index = numLeavesInPage_.size();
+  if (index >= kMaxPages ||
+      decompressedData_->capacity() > kMaxBytes - preloadedPageBytes_) {
+    return;
+  }
+  preloadedPageBytes_ += decompressedData_->capacity();
+  preloadedPages_.resize(index + 1);
+  preloadedPages_[index] = std::move(decompressedData_);
+}
 
 void PageReader::preloadRepDefs() {
   hasChunkRepDefs_ = true;

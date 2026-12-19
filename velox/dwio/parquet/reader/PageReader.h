@@ -215,6 +215,9 @@ class PageReader {
   // SeekableInputStreams.
   void preloadRepDefs();
 
+  // Keep the current V1 page for the values pass if space permits.
+  void preloadPage();
+
   // Sets row number info after reading a page header. If 'forRepDef',
   // does not set non-top level row numbers by repdefs. This is on
   // when seeking a non-top level page for the first time, i.e. for
@@ -525,6 +528,11 @@ class PageReader {
 
   // decompressed data for the page. Rep-def-data in V1, data alone in V2.
   BufferPtr decompressedData_;
+
+  // V1 repetition and definition levels share the compressed page with the
+  // values. Reuse a bounded prefix of pages decompressed for the levels pass.
+  std::vector<BufferPtr> preloadedPages_;
+  uint32_t preloadedPageBytes_{0};
 
   // First byte of decompressed encoded data. Contains the encoded data as a
   // contiguous run of bytes.

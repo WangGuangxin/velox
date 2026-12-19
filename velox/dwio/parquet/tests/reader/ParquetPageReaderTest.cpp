@@ -17,6 +17,7 @@
 #include "velox/dwio/parquet/reader/PageReader.h"
 
 #include <thrift/lib/cpp2/protocol/Serializer.h>
+#include <zstd.h>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/parquet/common/ParquetRuntimeStats.h"
 #include "velox/dwio/parquet/tests/ParquetTestBase.h"
@@ -436,6 +437,63 @@ TEST_F(ParquetPageReaderTest, dictionaryByteSizeOverflow) {
       CompressionKind::CompressionKind_NONE);
   VELOX_ASSERT_THROW(
       pageReader->skip(0), "Dictionary byte size overflow: 1073741825 * 4");
+}
+
+TEST_F(ParquetPageReaderTest, reuseRepeatedZstdPages) {
+  // Each page contains two present INT32 values with repetition level 0
+  // and definition level 1. Each level stream is a single RLE run.
+  const std::string page(
+      "\x02\0\0\0\x04\0"
+      "\x02\0\0\0\x04\x01"
+      "\x01\0\0\0\x02\0\0\0",
+      20);
+  std::string compressed(ZSTD_compressBound(page.size()), '\0');
+  auto size = ZSTD_compress(
+      compressed.data(), compressed.size(), page.data(), page.size(), 1);
+  ASSERT_FALSE(ZSTD_isError(size));
+  compressed.resize(size);
+  auto header =
+      serializePageHeader(createDataPageV1Header(page.size(), size, 2));
+  std::string chunk;
+  constexpr int32_t kPages = 130;
+  for (int i = 0; i < kPages; ++i) {
+    chunk += header;
+    chunk += compressed;
+  }
+  auto type = std::make_shared<ParquetTypeWithId>(
+      INTEGER(),
+      std::vector<std::unique_ptr<dwio::common::TypeWithId>>{},
+      0,
+      0,
+      0,
+      "items",
+      thrift::Type::INT32,
+      std::nullopt,
+      std::nullopt,
+      /*maxRepeat=*/1,
+      /*maxDefine=*/1,
+      /*isOptional=*/false,
+      /*isRepeated=*/true);
+  PageReader reader(
+      std::make_unique<SeekableArrayInputStream>(
+          chunk.data(), chunk.size(), 37),
+      *leafPool_,
+      type,
+      CompressionKind_ZSTD,
+      chunk.size(),
+      pageReaderStats_,
+      nullptr);
+  reader.decodeRepDefs(2 * kPages);
+  EXPECT_EQ(reader.repDefRange().second, 2 * kPages);
+
+  // Skip the first page, visit the rest, including the uncached tail.
+  reader.skip(3);
+  for (int i = 2; i < kPages; ++i) {
+    reader.skip(2);
+  }
+  const auto& metric = pageReaderStats_.columnMetrics.at(
+      std::string(ParquetRuntimeStats::kReusedPageBytesMetric.first));
+  EXPECT_EQ(metric.sum, 127 * page.size());
 }
 
 // Ensures the Snappy path validates the advertised uncompressed size against

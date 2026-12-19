@@ -33,6 +33,12 @@ struct ParquetRuntimeStats {
   inline static constexpr std::pair<std::string_view, RuntimeCounter::Unit>
       kPageLoadTimeNsMetric = {kPageLoadTimeNs, RuntimeCounter::Unit::kNanos};
 
+  /// Uncompressed bytes reused from the repetition and definition level pass.
+  inline static constexpr std::pair<std::string_view, RuntimeCounter::Unit>
+      kReusedPageBytesMetric = {
+          "reusedPageBytes",
+          RuntimeCounter::Unit::kBytes};
+
   /// Estimated memory used by the deserialized Parquet footer in bytes.
   inline static constexpr std::string_view kFooterEstimatedBytes =
       "footerEstimatedBytes";
