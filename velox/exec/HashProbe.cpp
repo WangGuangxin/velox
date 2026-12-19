@@ -531,6 +531,35 @@ void HashProbe::applyBloomFilterForJoinProbe() {
   }
 }
 
+void HashProbe::applyProbeRange() {
+  const auto [channel, lessThan, bound] = *probeRange_;
+  const auto& probe = input_->childAt(channel);
+  if (!activeRows_.hasSelections() || isLazyNotLoaded(*probe)) {
+    return;
+  }
+
+  const DecodedVector values(*probe, activeRows_);
+  const bool isBigint = probe->typeKind() == TypeKind::BIGINT;
+  int64_t rejected = 0;
+  activeRows_.applyToSelected([&](vector_size_t row) {
+    if (!values.isNullAt(row)) {
+      const int64_t value = isBigint ? values.valueAt<int64_t>(row)
+                                     : values.valueAt<int32_t>(row);
+      if (lessThan ? value < bound : value > bound) {
+        return;
+      }
+    }
+    activeRows_.setValid(row, false);
+    ++rejected;
+  });
+  if (rejected > 0) {
+    activeRows_.updateBounds();
+    addRuntimeStat(
+        std::string(HashProbeStatNames::kRangeRejectedRows),
+        RuntimeCounter(rejected));
+  }
+}
+
 void HashProbe::asyncWaitForHashTable() {
   checkRunning();
   VELOX_CHECK_NULL(table_);
@@ -560,6 +589,7 @@ void HashProbe::asyncWaitForHashTable() {
   }
 
   table_ = std::move(hashBuildResult->table);
+  probeRange_ = hashBuildResult->probeRange;
   initializeResultIter();
 
   VELOX_CHECK_NOT_NULL(table_);
@@ -881,6 +911,9 @@ void HashProbe::addInput(RowVectorPtr input) {
 
   // Remove proven misses before probing the hash table.
   applyBloomFilterForJoinProbe();
+  if (probeRange_) {
+    applyProbeRange();
+  }
 
   table_->prepareForJoinProbe(*lookup_.get(), input_, activeRows_, false);
 

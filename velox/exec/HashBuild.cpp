@@ -15,6 +15,9 @@
  */
 
 #include "velox/exec/HashBuild.h"
+#include <array>
+#include <limits>
+
 #include <fmt/format.h>
 #include "velox/common/base/Counters.h"
 #include "velox/common/base/StatsReporter.h"
@@ -226,6 +229,71 @@ bool HashBuild::setupCachedHashTable() {
   return false;
 }
 
+std::optional<HashJoinBridge::ProbeRange> HashBuild::probeRange(
+    BaseHashTable& table) const {
+  // Limit the extra pass to joins where a miss can skip a duplicate chain.
+  if (!isInnerJoin(joinType_) || !joinNode_->filter() ||
+      !table.hasDuplicateKeys()) {
+    return std::nullopt;
+  }
+  const auto* call =
+      dynamic_cast<const core::CallTypedExpr*>(joinNode_->filter().get());
+  if (!call || call->inputs().size() != 2) {
+    return std::nullopt;
+  }
+  const auto& name = call->name();
+  bool lessThan = name == "lt" || name == "lessthan";
+  if (!lessThan && name != "gt" && name != "greaterthan") {
+    return std::nullopt;
+  }
+
+  auto* probe =
+      dynamic_cast<const core::FieldAccessTypedExpr*>(call->inputs()[0].get());
+  auto* build =
+      dynamic_cast<const core::FieldAccessTypedExpr*>(call->inputs()[1].get());
+  if (!probe || !build || !probe->isInputColumn() || !build->isInputColumn() ||
+      probe->type() != build->type() ||
+      (probe->type() != INTEGER() && probe->type() != BIGINT())) {
+    return std::nullopt;
+  }
+
+  const auto& probeType = joinNode_->sources()[0]->outputType();
+  if (!probeType->containsChild(probe->name())) {
+    std::swap(probe, build);
+    lessThan = !lessThan;
+  }
+  if (!probeType->containsChild(probe->name()) ||
+      probeType->containsChild(build->name()) ||
+      !tableType_->containsChild(build->name())) {
+    return std::nullopt;
+  }
+  const auto column =
+      table.rows()->columnAt(tableType_->getChildIdx(build->name()));
+  // For an all-null column, the initial extreme rejects every probe value.
+  // Strict comparisons avoid arithmetic at the integer limits.
+  int64_t bound = lessThan ? std::numeric_limits<int64_t>::min()
+                           : std::numeric_limits<int64_t>::max();
+  BaseHashTable::RowsIterator iter;
+  std::array<char*, 1024> rows;
+  const bool isBigint = build->type() == BIGINT();
+  while (const auto count = table.listRows(
+             &iter,
+             RowContainer::ProbedFilter::kAll,
+             rows,
+             RowContainer::kUnlimited)) {
+    for (int32_t i = 0; i < count; ++i) {
+      if (!RowContainer::isNullAt(rows[i], column)) {
+        const auto* address = rows[i] + column.offset();
+        const int64_t value = isBigint ? folly::loadUnaligned<int64_t>(address)
+                                       : folly::loadUnaligned<int32_t>(address);
+        bound = lessThan ? std::max(bound, value) : std::min(bound, value);
+      }
+    }
+  }
+  return HashJoinBridge::ProbeRange{
+      probeType->getChildIdx(probe->name()), lessThan, bound};
+}
+
 bool HashBuild::getHashTableFromCache() {
   if (!useHashTableCache()) {
     return false;
@@ -243,7 +311,11 @@ bool HashBuild::getHashTableFromCache() {
   // We pass a shared_ptr copy (not std::move) since the cache retains
   // ownership.
   joinBridge_->setHashTable(
-      cacheEntry_->table, {}, cacheEntry_->hasNullKeys, nullptr);
+      cacheEntry_->table,
+      {},
+      cacheEntry_->hasNullKeys,
+      nullptr,
+      probeRange(*cacheEntry_->table));
   // Record cache hit metric.
   stats_.wlock()->addRuntimeStat(
       std::string(BaseHashTable::kHashTableCacheHit), RuntimeCounter(1));
@@ -1022,7 +1094,8 @@ bool HashBuild::finishHashBuild() {
       table,
       std::move(spillPartitions),
       joinHasNullKeys_,
-      std::move(tableSpillFunc));
+      std::move(tableSpillFunc),
+      probeRange(*table));
 
   if (canSpill()) {
     stateCleared_ = true;

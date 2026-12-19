@@ -225,7 +225,8 @@ void HashJoinBridge::setHashTable(
     std::shared_ptr<BaseHashTable> table,
     SpillPartitionSet spillPartitionSet,
     bool hasNullKeys,
-    HashJoinTableSpillFunc&& tableSpillFunc) {
+    HashJoinTableSpillFunc&& tableSpillFunc,
+    std::optional<ProbeRange> probeRange) {
   VELOX_CHECK_NOT_NULL(table, "setHashTable called with null table");
   VELOX_CHECK(table->numDistinct() == 0 || spillPartitionSet.empty());
   std::vector<ContinuePromise> promises;
@@ -244,6 +245,7 @@ void HashJoinBridge::setHashTable(
         std::move(restoringSpillPartitionId_),
         spillPartitionIdSet,
         hasNullKeys);
+    buildResult_->probeRange = probeRange;
     restoringSpillPartitionId_.reset();
     promises = std::move(promises_);
   }

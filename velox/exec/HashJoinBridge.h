@@ -50,6 +50,14 @@ class HashJoinBridge : public JoinBridge {
 
   void reclaim();
 
+  /// Necessary condition for an inner join match on a strict inequality.
+  /// The probe value must be strictly below (or above) the build bound.
+  struct ProbeRange {
+    column_index_t channel;
+    bool lessThan;
+    int64_t bound;
+  };
+
   /// Invoked by the build operator to set the built hash table.
   /// 'spillPartitionSet' contains the spilled partitions while building
   /// 'table' which only applies if the disk spilling is enabled.
@@ -58,7 +66,8 @@ class HashJoinBridge : public JoinBridge {
       std::shared_ptr<BaseHashTable> table,
       SpillPartitionSet spillPartitionSet,
       bool hasNullKeys,
-      HashJoinTableSpillFunc&& tableSpillFunc);
+      HashJoinTableSpillFunc&& tableSpillFunc,
+      std::optional<ProbeRange> probeRange = std::nullopt);
 
   void setHashTable(
       std::shared_ptr<wave::HashTableHolder> table,
@@ -96,6 +105,7 @@ class HashJoinBridge : public JoinBridge {
 
     bool hasNullKeys;
     std::shared_ptr<BaseHashTable> table;
+    std::optional<ProbeRange> probeRange;
 
     std::shared_ptr<wave::HashTableHolder> waveTable;
 

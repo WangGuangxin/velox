@@ -129,6 +129,10 @@ class HashBuild final : public Operator {
   // Returns false if we need to build the table (cache miss).
   bool getHashTableFromCache();
 
+  // Compute a bound once per completed table, shared by all probe drivers.
+  std::optional<HashJoinBridge::ProbeRange> probeRange(
+      BaseHashTable& table) const;
+
   // Called when waiting for a cached hash table from another task.
   // Returns true if the cached table was received and noMoreInput was called.
   bool receivedCachedHashTable();

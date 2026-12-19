@@ -21,6 +21,10 @@ namespace facebook::velox::exec {
 
 /// Names of the runtime stats reported by HashProbe.
 struct HashProbeStatNames {
+  /// Probe rows rejected by a strict inequality against the build range.
+  static constexpr std::string_view kRangeRejectedRows =
+      "integralRangeRejectedProbeRows";
+
   /// Size of the bloom filter in bytes.
   static constexpr std::string_view kBloomFilterSize = "bloomFilterSize";
 

@@ -130,6 +130,9 @@ class HashProbe : public Operator {
   // miss can be handled by the join's existing unmatched-row path.
   void applyBloomFilterForJoinProbe();
 
+  // Deselect probe rows that cannot pass the join filter for any build key.
+  void applyProbeRange();
+
   // Invoked to wait for the hash table to be built by the hash build operators
   // asynchronously. The function also sets up the internal state for
   // potentially spilling input or reading spilled input or recursively spill
@@ -450,6 +453,7 @@ class HashProbe : public Operator {
   // Current working hash table that is shared between other HashProbes in other
   // Drivers of the same pipeline.
   std::shared_ptr<BaseHashTable> table_;
+  std::optional<HashJoinBridge::ProbeRange> probeRange_;
 
   // Indicates whether there was no input. Used for right semi join project.
   bool noInput_{true};
