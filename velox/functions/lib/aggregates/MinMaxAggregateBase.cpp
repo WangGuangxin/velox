@@ -622,39 +622,66 @@ class MinAggregate : public MinMaxAggregateBase {
   }
 };
 
-// The current min or max of a VARCHAR or VARBINARY group. A value that is not
-// inline in the StringView is copied into 'buffer'. Small buffers are kept
-// for reuse. Large buffers are released when the current value shrinks enough.
+// The current min or max of a VARCHAR or VARBINARY group. A value longer than
+// StringView::kInlineSize is copied into the HashStringAllocator: sizes up to
+// HashStringAllocator::Header::kSizeMask use allocate() (and are recovered via
+// headerOf() for in-place reuse when later values fit), while larger values use
+// allocateFromPool() / freeToPool().
 struct StringMinMaxAccumulator {
   StringView value;
-  HashStringAllocator::Header* buffer{nullptr};
 
   void write(StringView newValue, HashStringAllocator* allocator) {
-    const auto size = newValue.isInline() ? 0 : newValue.size();
-    if (buffer != nullptr) {
-      const auto capacity = buffer->size();
-      // Keep at least a fourfold gap between growing and shrinking a large
-      // buffer to avoid reallocating on small changes in string length.
-      if (size > capacity ||
-          (capacity > HashStringAllocator::kMaxAlloc && size <= capacity / 4)) {
-        destroy(allocator);
-      }
-    }
-    if (size == 0) {
+    if (newValue.isInline()) {
+      destroy(allocator);
       value = newValue;
       return;
     }
-    if (buffer == nullptr) {
-      buffer = allocator->allocate(size);
+
+    const size_t newSize = newValue.size();
+    if (newSize > HashStringAllocator::Header::kSizeMask) {
+      if (!value.isInline() && value.size() == newSize) {
+        auto* data = const_cast<char*>(value.data());
+        std::memcpy(data, newValue.data(), newSize);
+        value = StringView(data, static_cast<int32_t>(newSize));
+        return;
+      }
+      auto* data = static_cast<char*>(allocator->allocateFromPool(newSize));
+      std::memcpy(data, newValue.data(), newSize);
+      destroy(allocator);
+      value = StringView(data, static_cast<int32_t>(newSize));
+      return;
     }
-    std::memcpy(buffer->begin(), newValue.data(), size);
-    value = StringView(buffer->begin(), size);
+
+    const auto size = static_cast<int32_t>(newSize);
+    if (!value.isInline() &&
+        value.size() <= HashStringAllocator::Header::kSizeMask) {
+      auto* header = HashStringAllocator::headerOf(value.data());
+      const int32_t capacity = header->size();
+      // Keep at least a fourfold gap between growing and shrinking a large
+      // buffer to avoid reallocating on small changes in string length.
+      if (size <= capacity &&
+          !(capacity > HashStringAllocator::kMaxAlloc &&
+            size <= capacity / 4)) {
+        std::memcpy(header->begin(), newValue.data(), size);
+        value = StringView(header->begin(), size);
+        return;
+      }
+    }
+
+    auto* newHeader = allocator->allocate(size);
+    std::memcpy(newHeader->begin(), newValue.data(), size);
+    destroy(allocator);
+    value = StringView(newHeader->begin(), size);
   }
 
   void destroy(HashStringAllocator* allocator) {
-    if (buffer != nullptr) {
-      allocator->free(buffer);
-      buffer = nullptr;
+    if (!value.isInline()) {
+      if (value.size() > HashStringAllocator::Header::kSizeMask) {
+        allocator->freeToPool(const_cast<char*>(value.data()), value.size());
+      } else {
+        allocator->free(HashStringAllocator::headerOf(value.data()));
+      }
+      value = StringView();
     }
   }
 };
@@ -702,7 +729,8 @@ class StringMinMaxAggregate : public exec::Aggregate {
 
   void extractValues(char** groups, int32_t numGroups, VectorPtr* result)
       override {
-    VELOX_CHECK(result);
+    VELOX_CHECK_NOT_NULL(result);
+    VELOX_CHECK_NOT_NULL(*result);
     auto* flatResult = (*result)->asFlatVector<StringView>();
     VELOX_CHECK_NOT_NULL(flatResult);
     flatResult->resize(numGroups);
@@ -736,10 +764,8 @@ class StringMinMaxAggregate : public exec::Aggregate {
       rows.applyToSelected([&](vector_size_t i) { update(groups[i], value); });
       return;
     }
-    rows.applyToSelected([&](vector_size_t i) {
-      if (!decoded_.isNullAt(i)) {
-        update(groups[i], decoded_.valueAt<StringView>(i));
-      }
+    forEachNonConstant(rows, [&](vector_size_t i, StringView value) {
+      update(groups[i], value);
     });
   }
 
@@ -763,11 +789,22 @@ class StringMinMaxAggregate : public exec::Aggregate {
       }
       return;
     }
-    rows.applyToSelected([&](vector_size_t i) {
-      if (!decoded_.isNullAt(i)) {
-        update(group, decoded_.valueAt<StringView>(i));
+
+    const bool groupIsNull = isNull(group);
+    bool hasValue = !groupIsNull;
+    StringView best =
+        hasValue ? value<StringMinMaxAccumulator>(group)->value : StringView();
+    bool updated{false};
+    forEachNonConstant(rows, [&](vector_size_t /*i*/, StringView candidate) {
+      if (!hasValue || (isMax ? candidate > best : candidate < best)) {
+        best = candidate;
+        hasValue = true;
+        updated = true;
       }
     });
+    if (updated) {
+      writeValue(group, best, groupIsNull);
+    }
   }
 
   void addSingleGroupIntermediateResults(
@@ -797,14 +834,58 @@ class StringMinMaxAggregate : public exec::Aggregate {
   }
 
  private:
-  void update(char* group, StringView newValue) {
+  template <typename TCallback>
+  void forEachNonConstant(const SelectivityVector& rows, TCallback&& callback) {
+    if (decoded_.isIdentityMapping()) {
+      const auto* data = decoded_.data<StringView>();
+      if (data == nullptr) {
+        return;
+      }
+      if (const auto* rawNulls = decoded_.nulls(&rows)) {
+        rows.applyToSelected([&](vector_size_t i) {
+          if (!bits::isBitNull(rawNulls, i)) {
+            callback(i, data[i]);
+          }
+        });
+      } else {
+        rows.applyToSelected([&](vector_size_t i) { callback(i, data[i]); });
+      }
+      return;
+    }
+
+    if (decoded_.mayHaveNulls()) {
+      rows.applyToSelected([&](vector_size_t i) {
+        if (!decoded_.isNullAt(i)) {
+          callback(i, decoded_.valueAt<StringView>(i));
+        }
+      });
+    } else {
+      rows.applyToSelected([&](vector_size_t i) {
+        callback(i, decoded_.valueAt<StringView>(i));
+      });
+    }
+  }
+
+  void writeValue(char* group, StringView newValue, bool groupIsNull) {
     auto* accumulator = value<StringMinMaxAccumulator>(group);
-    // clearNull() returns true for the first value of the group.
-    if (clearNull(group) ||
-        (isMax ? newValue > accumulator->value
-               : newValue < accumulator->value)) {
+    if (accumulator->value.isInline() && newValue.isInline()) {
+      accumulator->value = newValue;
+    } else {
       auto tracker = trackRowSize(group);
       accumulator->write(newValue, allocator_);
+    }
+    if (groupIsNull) {
+      clearNull(group);
+    }
+  }
+
+  void update(char* group, StringView newValue) {
+    auto* accumulator = value<StringMinMaxAccumulator>(group);
+    const bool groupIsNull = isNull(group);
+    if (groupIsNull ||
+        (isMax ? newValue > accumulator->value
+               : newValue < accumulator->value)) {
+      writeValue(group, newValue, groupIsNull);
     }
   }
 

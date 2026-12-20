@@ -2163,17 +2163,18 @@ uint32_t aggregateAndReadRowSize(
     const TypePtr& intermediateType,
     const std::vector<VectorPtr>& args) {
   VELOX_CHECK(!args.empty());
+  VELOX_CHECK_GT(args.front()->size(), 0);
   std::vector<TypePtr> argTypes;
   argTypes.reserve(args.size());
   for (const auto& arg : args) {
     argTypes.push_back(arg->type());
   }
-  auto fn = createAggregateFunction(name, argTypes, /*config=*/{}, args);
-  auto groupRows = makeGroupRows(*fn, intermediateType, pool);
-  char* group = initializeGroup(*fn, *groupRows);
+  auto aggregate = createAggregateFunction(name, argTypes, /*config=*/{}, args);
+  auto groupRows = makeGroupRows(*aggregate, intermediateType, pool);
+  char* group = initializeGroup(*aggregate, *groupRows);
   const SelectivityVector rows(args.front()->size());
   std::vector<char*> groups(rows.size(), group);
-  fn->addRawInput(groups.data(), rows, args, false);
+  aggregate->addRawInput(groups.data(), rows, args, false);
   return groupRows->rowSize(group) - groupRows->fixedRowSize();
 }
 

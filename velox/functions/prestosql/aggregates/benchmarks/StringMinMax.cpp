@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <fmt/format.h>
 #include <folly/Benchmark.h>
 #include <folly/init/Init.h>
 #include <string>
@@ -80,8 +81,39 @@ class StringMinMaxBenchmark : public OperatorTestBase {
       fuzzer.setOptions(options);
       children.emplace_back(fuzzer.fuzzFlat(VARCHAR()));
 
+      // Long strings sharing a 32-byte prefix to exercise comparisons past the
+      // 4-byte StringView prefix.
+      options.nullRatio = 0;
+      options.stringVariableLength = false;
+      options.stringLength = 16;
+      fuzzer.setOptions(options);
+      auto suffixVector = fuzzer.fuzzFlat(VARCHAR());
+      auto* suffixFlat = suffixVector->asFlatVector<StringView>();
+      static const std::string kSharedPrefix(32, 'p');
+      children.emplace_back(
+          makeFlatVector<std::string>(kRowsPerVector, [&](auto row) {
+            return kSharedPrefix + suffixFlat->valueAt(row).str();
+          }));
+
+      // Monotonically increasing 48-byte strings to exercise frequent
+      // accumulator updates.
+      children.emplace_back(
+          makeFlatVector<std::string>(kRowsPerVector, [&](auto row) {
+            const int64_t sequence =
+                static_cast<int64_t>(i) * kRowsPerVector + row;
+            return fmt::format("{:048d}", sequence);
+          }));
+
+      // Variable-length strings mixing inline and out-of-line values.
+      options.nullRatio = 0;
+      options.stringVariableLength = true;
+      options.stringLength = 64;
+      fuzzer.setOptions(options);
+      children.emplace_back(fuzzer.fuzzFlat(VARCHAR()));
+
       // Extra long string columns for multi-aggregate benchmark.
       options.nullRatio = 0;
+      options.stringVariableLength = false;
       options.stringLength = 48;
       fuzzer.setOptions(options);
       for (int32_t c = 0; c < 8; ++c) {
@@ -95,6 +127,9 @@ class StringMinMaxBenchmark : public OperatorTestBase {
           "long_str",
           "short_str_null",
           "long_str_null",
+          "shared_prefix_str",
+          "sorted_long_str",
+          "varlen_str",
           "s0",
           "s1",
           "s2",
@@ -187,6 +222,17 @@ void runMulti(uint32_t iterations, const std::vector<std::string>& keys) {
 // Global (single group) aggregation.
 BENCHMARK_NAMED_PARAM(runSingle, global_min_short, {}, "min(short_str)");
 BENCHMARK_NAMED_PARAM(runSingle, global_max_long, {}, "max(long_str)");
+BENCHMARK_NAMED_PARAM(
+    runSingle,
+    global_max_shared_prefix,
+    {},
+    "max(shared_prefix_str)");
+BENCHMARK_NAMED_PARAM(
+    runSingle,
+    global_max_sorted_long,
+    {},
+    "max(sorted_long_str)");
+BENCHMARK_NAMED_PARAM(runSingle, global_max_varlen, {}, "max(varlen_str)");
 BENCHMARK_DRAW_LINE();
 
 // Low-cardinality grouping (100 groups).
@@ -194,6 +240,21 @@ BENCHMARK_NAMED_PARAM(runSingle, k_low_min_short, {"k_low"}, "min(short_str)");
 BENCHMARK_NAMED_PARAM(runSingle, k_low_max_short, {"k_low"}, "max(short_str)");
 BENCHMARK_NAMED_PARAM(runSingle, k_low_min_long, {"k_low"}, "min(long_str)");
 BENCHMARK_NAMED_PARAM(runSingle, k_low_max_long, {"k_low"}, "max(long_str)");
+BENCHMARK_NAMED_PARAM(
+    runSingle,
+    k_low_max_shared_prefix,
+    {"k_low"},
+    "max(shared_prefix_str)");
+BENCHMARK_NAMED_PARAM(
+    runSingle,
+    k_low_max_sorted_long,
+    {"k_low"},
+    "max(sorted_long_str)");
+BENCHMARK_NAMED_PARAM(
+    runSingle,
+    k_low_max_varlen,
+    {"k_low"},
+    "max(varlen_str)");
 BENCHMARK_NAMED_PARAM(
     runSingle,
     k_low_min_short_null,

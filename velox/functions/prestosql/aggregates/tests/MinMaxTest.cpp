@@ -515,6 +515,7 @@ TEST_F(MinMaxTest, trackRowSize) {
   };
   // Inline strings live in the row, so nothing should be tracked.
   const std::vector<std::string> inlineStrings{"c", "a", "e", "b", "d"};
+  const std::string mediumString(2'000, 'm');
   const std::string largeString(64 << 10, 'm');
 
   // Bound the tracked size rather than just requiring it to be non-zero, so a
@@ -524,8 +525,10 @@ TEST_F(MinMaxTest, trackRowSize) {
 
   for (const auto& name : {"min", "max"}) {
     SCOPED_TRACE(name);
-    // Both replacements are new extrema, even though they are much shorter.
+    // All replacements are new extrema, even though they are much shorter.
     const char replacement = std::string_view(name) == "min" ? 'a' : 'z';
+    const std::vector<std::string> mediumToInline{
+        mediumString, std::string(1, replacement)};
     const std::vector<std::string> largeToInline{
         largeString, std::string(1, replacement)};
     const std::vector<std::string> largeToSmall{
@@ -544,6 +547,11 @@ TEST_F(MinMaxTest, trackRowSize) {
 
       EXPECT_EQ(
           functions::aggregate::test::aggregateAndReadRowSize(
+              pool(), name, type, {makeFlatVector(mediumToInline, type)}),
+          0);
+
+      EXPECT_EQ(
+          functions::aggregate::test::aggregateAndReadRowSize(
               pool(), name, type, {makeFlatVector(largeToInline, type)}),
           0);
 
@@ -553,6 +561,102 @@ TEST_F(MinMaxTest, trackRowSize) {
       EXPECT_GE(shrunkSize, stringBytes);
       EXPECT_LE(shrunkSize, stringBytes + kAllocatorSlack);
     }
+  }
+}
+
+TEST_F(MinMaxTest, stringByteOrder) {
+  // Verifies unsigned byte comparison and embedded NUL bytes for both inline
+  // and out-of-line strings, across global and grouped aggregations.
+  const std::string longPrefix(20, 'p');
+  const std::string empty;
+  const std::string nul(1, '\0');
+  const std::string twoNuls(2, '\0');
+  const std::string aNul = std::string("a") + nul;
+  const std::string aNulB = std::string("a") + nul + "b";
+  const std::string longNul = longPrefix + nul;
+  const std::string longNulA = longPrefix + nul + "a";
+  const std::string lowByte(1, '\x7f');
+  const std::string longLowByte = longPrefix + '\x7f';
+
+  for (const auto& type : std::vector<TypePtr>{VARCHAR(), VARBINARY()}) {
+    SCOPED_TRACE(type->toString());
+    // Use valid UTF-8 sequences with leading bytes >= 0x80 for VARCHAR so
+    // DWRF StringStatistics serialization stays valid UTF-8, and raw single
+    // high bytes for VARBINARY.
+    const std::string highByte =
+        type->isVarchar() ? std::string("\xc2\x80") : std::string(1, '\x80');
+    const std::string maxByte = type->isVarchar() ? std::string("\xef\xbf\xbf")
+                                                  : std::string(1, '\xff');
+    const std::string longHighByte = longPrefix + highByte;
+    const auto makeStrings =
+        [&](const std::vector<std::optional<std::string>>& values) {
+          return makeNullableFlatVector<std::string>(values, type);
+        };
+
+    // Grouped cases: each group isolates one comparison edge case.
+    const auto input = makeRowVector({
+        makeFlatVector<int64_t>({0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4}),
+        makeStrings({
+            // Group 0: empty vs NUL vs double NUL.
+            twoNuls,
+            empty,
+            nul,
+            // Group 1: prefix ending in NUL within inline prefix.
+            aNulB,
+            "a",
+            aNul,
+            // Group 2: embedded NUL after the 4-byte prefix.
+            longNulA,
+            longPrefix,
+            longNul,
+            // Group 3: signed vs unsigned byte order (inline).
+            lowByte,
+            maxByte,
+            highByte,
+            // Group 4: signed vs unsigned byte order (out-of-line).
+            longHighByte,
+            longLowByte,
+        }),
+    });
+
+    const auto expectedGrouped = makeRowVector({
+        makeFlatVector<int64_t>({0, 1, 2, 3, 4}),
+        makeStrings({empty, "a", longPrefix, lowByte, longLowByte}),
+        makeStrings({twoNuls, aNulB, longNulA, maxByte, longHighByte}),
+    });
+
+    AggregationTester(*this)
+        .inputs({input})
+        .groupBy({"c0"})
+        .aggregates({"min(c1)", "max(c1)"})
+        .assertResults(expectedGrouped);
+
+    // Global (single-group) aggregation across multiple batches, including
+    // all-null and monotonic batches.
+    const std::vector<RowVectorPtr> globalInputs{
+        makeRowVector({makeStrings({std::nullopt, std::nullopt})}),
+        makeRowVector({makeStrings({
+            longPrefix + "1",
+            longPrefix + "2",
+            longPrefix + "3",
+            longHighByte,
+        })}),
+        makeRowVector({makeStrings({
+            longPrefix + "2",
+            longLowByte,
+            nul,
+            empty,
+        })}),
+    };
+    const auto expectedGlobal = makeRowVector({
+        makeStrings({empty}),
+        makeStrings({longHighByte}),
+    });
+
+    AggregationTester(*this)
+        .inputs(globalInputs)
+        .aggregates({"min(c0)", "max(c0)"})
+        .assertResults(expectedGlobal);
   }
 }
 
