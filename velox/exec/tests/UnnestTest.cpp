@@ -76,6 +76,74 @@ TEST_P(UnnestTest, basicArray) {
       "SELECT c0, UNNEST(c1) FROM tmp WHERE c0 % 7 > 0");
 }
 
+TEST_P(UnnestTest, singletonArray) {
+  constexpr vector_size_t kSize = 20;
+  auto replicated =
+      makeFlatVector<int64_t>(kSize, [](auto row) { return 100 + row; });
+
+  // Exact-length singleton array and a non-zero offset slice over a wider
+  // element vector.
+  {
+    auto exact = makeArrayVector<int32_t>(
+        kSize,
+        [](auto /*row*/) { return 1; },
+        [](auto row, auto /*index*/) { return 10 * row; });
+    auto input = makeRowVector({replicated, exact});
+    auto expected = makeRowVector(
+        {replicated,
+         makeFlatVector<int32_t>(kSize, [](auto row) { return 10 * row; })});
+    queryBuilder(PlanBuilder().values(input).unnest({"c0"}, {"c1"}).planNode())
+        .assertResults(expected);
+
+    auto prunedPlan =
+        PlanBuilder()
+            .values(input)
+            .unnest(
+                {"c0"},
+                {"c1"},
+                std::vector<std::optional<std::string>>{std::nullopt})
+            .planNode();
+    queryBuilder(prunedPlan).assertResults(makeRowVector({replicated}));
+  }
+
+  {
+    auto wider = makeArrayVector<int32_t>(
+        kSize + 6,
+        [](auto /*row*/) { return 1; },
+        [](auto row, auto /*index*/) { return 50 + row; });
+    auto sliced = wider->slice(3, kSize);
+    auto input = makeRowVector({replicated, sliced});
+    auto expected = makeRowVector(
+        {replicated,
+         makeFlatVector<int32_t>(kSize, [](auto row) { return 53 + row; })});
+    queryBuilder(PlanBuilder().values(input).unnest({"c0"}, {"c1"}).planNode())
+        .assertResults(expected);
+  }
+
+  // Non-contiguous singleton offsets fall back to the general path.
+  {
+    auto elements =
+        makeFlatVector<int32_t>(kSize, [](auto row) { return 200 + row; });
+    auto offsets = allocateOffsets(kSize, pool());
+    auto sizes = allocateSizes(kSize, pool());
+    auto* rawOffsets = offsets->asMutable<vector_size_t>();
+    auto* rawSizes = sizes->asMutable<vector_size_t>();
+    for (vector_size_t row = 0; row < kSize; ++row) {
+      rawOffsets[row] = kSize - 1 - row;
+      rawSizes[row] = 1;
+    }
+    auto reversed = std::make_shared<ArrayVector>(
+        pool(), ARRAY(INTEGER()), nullptr, kSize, offsets, sizes, elements);
+    auto input = makeRowVector({replicated, reversed});
+    auto expected =
+        makeRowVector({replicated, makeFlatVector<int32_t>(kSize, [](auto row) {
+                         return 200 + kSize - 1 - row;
+                       })});
+    queryBuilder(PlanBuilder().values(input).unnest({"c0"}, {"c1"}).planNode())
+        .assertResults(expected);
+  }
+}
+
 TEST_P(UnnestTest, skipArrayElement) {
   auto vector = makeRowVector({
       makeFlatVector<int64_t>({1, 2}),
