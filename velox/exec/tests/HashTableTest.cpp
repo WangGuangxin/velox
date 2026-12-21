@@ -623,6 +623,96 @@ TEST_P(HashTableTest, int2SparseNormalizedMostMiss) {
   testCycle(BaseHashTable::HashMode::kNormalizedKey, 100000, 2, type, 2);
 }
 
+TEST_P(HashTableTest, repeatedNormalizedKeys) {
+  constexpr vector_size_t kProbeSize = 512;
+  constexpr int64_t kStep = 1'000'000;
+  const auto keyType = ROW({"k1", "k2"}, BIGINT());
+
+  // Aggregation groupProbe over consecutive runs of 16 identical normalized
+  // keys, with keys repeating in later runs within the same prefetch window.
+  {
+    auto table = createHashTableForAggregation(keyType, 2);
+    HashLookup lookup(table->hashers(), pool());
+    auto seed = makeRowVector(
+        {"k1", "k2"},
+        {makeFlatVector<int64_t>(2'000, [](auto row) { return row * kStep; }),
+         makeFlatVector<int64_t>(
+             2'000, [](auto row) { return (2'000 - row) * kStep; })});
+    insertGroups(*seed, lookup, *table);
+    ASSERT_EQ(table->hashMode(), BaseHashTable::HashMode::kNormalizedKey);
+
+    auto probe = makeRowVector(
+        {"k1", "k2"},
+        {makeFlatVector<int64_t>(
+             kProbeSize,
+             [](auto row) { return ((row / 16) % 5) * 777'777 + 1; }),
+         makeFlatVector<int64_t>(
+             kProbeSize, [](auto row) { return ((row / 16) % 5) * 7 + 1; })});
+    insertGroups(*probe, lookup, *table);
+    ASSERT_EQ(table->hashMode(), BaseHashTable::HashMode::kNormalizedKey);
+    EXPECT_EQ(table->numDistinct(), 2'005);
+    EXPECT_THAT(lookup.newGroups, testing::ElementsAre(0, 16, 32, 48, 64));
+    for (vector_size_t row = 0; row < kProbeSize; ++row) {
+      const auto canonicalRow = ((row / 16) % 5) * 16;
+      EXPECT_EQ(lookup.hits[row], lookup.hits[canonicalRow]) << row;
+    }
+    table->checkConsistency();
+  }
+
+  // Join joinProbe over consecutive runs of matching and missing normalized
+  // keys.
+  {
+    constexpr int32_t kBuildSize = 2'048;
+    std::vector<std::unique_ptr<VectorHasher>> keyHashers;
+    keyHashers.push_back(std::make_unique<VectorHasher>(BIGINT(), 0));
+    keyHashers.push_back(std::make_unique<VectorHasher>(BIGINT(), 1));
+    auto table = HashTable<true>::createForJoin(
+        std::move(keyHashers),
+        {},
+        pool(),
+        {.allowDuplicates = true, .minTableSizeForParallelJoinBuild = 1'000});
+    auto build = makeRowVector(
+        {"k1", "k2"},
+        {makeFlatVector<int64_t>(
+             kBuildSize, [](auto row) { return row * 2 * kStep; }),
+         makeFlatVector<int64_t>(
+             kBuildSize, [](auto row) { return row * 2; })});
+    copyVectorsToTable({build}, 0, table.get());
+    table->prepareJoinTable(
+        {},
+        BaseHashTable::kNoSpillInputStartPartitionBit,
+        1'000'000,
+        false,
+        executor_.get());
+    ASSERT_EQ(table->hashMode(), BaseHashTable::HashMode::kNormalizedKey);
+
+    // Even run indices match build keys; odd run indices fall between build
+    // keys within the VectorHasher range and miss.
+    auto probe = makeRowVector(
+        {"k1", "k2"},
+        {makeFlatVector<int64_t>(
+             kProbeSize, [](auto row) { return (row / 16) * kStep; }),
+         makeFlatVector<int64_t>(
+             kProbeSize, [](auto row) { return row / 16; })});
+    SelectivityVector selectivity(kProbeSize);
+    HashLookup lookup(table->hashers(), pool());
+    table->prepareForJoinProbe(lookup, probe, selectivity, false);
+    ASSERT_EQ(lookup.rows.size(), kProbeSize);
+    lookup.hits.resize(kProbeSize);
+    std::fill(lookup.hits.begin(), lookup.hits.end(), nullptr);
+    table->joinProbe(lookup);
+    for (vector_size_t row = 0; row < kProbeSize; ++row) {
+      const auto run = row / 16;
+      if (run % 2 == 0) {
+        ASSERT_NE(lookup.hits[row], nullptr) << row;
+        EXPECT_EQ(lookup.hits[row], lookup.hits[run * 16]) << row;
+      } else {
+        EXPECT_EQ(lookup.hits[row], nullptr) << row;
+      }
+    }
+  }
+}
+
 TEST_P(HashTableTest, structKey) {
   auto type =
       ROW({"key"}, {ROW({"k1", "k2", "k3"}, {BIGINT(), VARCHAR(), BIGINT()})});
