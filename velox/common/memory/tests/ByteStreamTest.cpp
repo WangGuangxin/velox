@@ -436,6 +436,31 @@ TEST_F(ByteStreamTest, unalignedWrite) {
   ASSERT_EQ(stream.size(), kSize);
 }
 
+TEST_F(ByteStreamTest, shortStringViewWrite) {
+  auto arena = newArena();
+  ByteOutputStream stream(arena.get());
+  // Start with a small initial range so writes also cross range boundaries.
+  stream.startWrite(32);
+
+  std::string expected;
+  for (int round = 0; round < 20; ++round) {
+    for (int length = 0; length <= 24; ++length) {
+      std::string piece(length, '\0');
+      for (int i = 0; i < length; ++i) {
+        piece[i] = static_cast<char>('a' + (round + length + i) % 26);
+      }
+      stream.appendStringView(StringView(piece));
+      expected.append(piece);
+    }
+  }
+
+  ASSERT_EQ(stream.size(), expected.size());
+  std::stringstream stringStream;
+  OStreamOutputStream out(&stringStream);
+  stream.flush(&out);
+  EXPECT_EQ(stringStream.str(), expected);
+}
+
 TEST_F(ByteStreamTest, hugeWrite) {
   const int64_t kSize =
       std::numeric_limits<int32_t>::max() + static_cast<int64_t>(1);
