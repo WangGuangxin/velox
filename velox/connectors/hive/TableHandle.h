@@ -159,6 +159,10 @@ class HiveTableHandle : public connector::FileTableHandle {
     return indexColumns_;
   }
 
+  ColumnHandlePtr withRequiredSubfields(
+      const ColumnHandle& column,
+      std::vector<common::Subfield>&& subfields) const override;
+
   /// Return filter column handles as FileColumnHandlePtr for the generic scan
   /// pipeline.
   std::vector<connector::FileColumnHandlePtr> filterColumnHandles()

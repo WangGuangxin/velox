@@ -217,6 +217,34 @@ HiveTableHandle::HiveTableHandle(
           std::move(filterColumnHandles),
           sampleRate) {}
 
+ColumnHandlePtr HiveTableHandle::withRequiredSubfields(
+    const ColumnHandle& column,
+    std::vector<common::Subfield>&& subfields) const {
+  // A complete projection is owned by the caller. In particular, the scan
+  // will not add back fields used by its remaining filter in this case.
+  if (requiredSubfieldsComplete() || typeid(*this) != typeid(HiveTableHandle) ||
+      typeid(column) != typeid(HiveColumnHandle)) {
+    return nullptr;
+  }
+  const auto& handle = static_cast<const HiveColumnHandle&>(column);
+  if (handle.columnType() != HiveColumnHandle::ColumnType::kRegular ||
+      !handle.requiredSubfields().empty() || !handle.extractions().empty() ||
+      handle.postProcessor() || *handle.dataType() != *handle.hiveType()) {
+    return nullptr;
+  }
+
+  return std::make_shared<HiveColumnHandle>(
+      handle.name(),
+      handle.columnType(),
+      handle.dataType(),
+      handle.hiveType(),
+      std::move(subfields),
+      HiveColumnHandle::ColumnParseParameters{
+          handle.isPartitionDateValueDaysSinceEpoch()
+              ? HiveColumnHandle::ColumnParseParameters::kDaysSinceEpoch
+              : HiveColumnHandle::ColumnParseParameters::kISO8601});
+}
+
 std::string HiveTableHandle::toString() const {
   std::stringstream out;
   out << "table: " << name();

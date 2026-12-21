@@ -43,7 +43,10 @@
 
 namespace facebook::velox {
 class Config;
-}
+namespace common {
+class Subfield;
+} // namespace common
+} // namespace facebook::velox
 namespace facebook::velox::wave {
 class WaveDataSource;
 }
@@ -184,6 +187,15 @@ class ConnectorTableHandle : public ISerializable {
 
   const std::string& connectorId() const {
     return connectorId_;
+  }
+
+  /// Returns a column handle restricted to the paths needed above this scan.
+  /// The connector must preserve the column type and any fields needed by
+  /// its own filters. Returns nullptr if narrowing is unsupported or unsafe.
+  virtual ColumnHandlePtr withRequiredSubfields(
+      const ColumnHandle& /*column*/,
+      std::vector<common::Subfield>&& /*subfields*/) const {
+    return nullptr;
   }
 
   /// Returns the table name.
