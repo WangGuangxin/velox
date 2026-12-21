@@ -118,6 +118,32 @@ BlockingReason fromStateToBlockingReason(ProbeOperatorState state) {
   }
 }
 
+// Presto uses neq, while Spark represents <> as not(equalto(...)).
+bool isIntegralNotEqual(const core::TypedExprPtr& filter) {
+  const auto* call = dynamic_cast<const core::CallTypedExpr*>(filter.get());
+  if (!call) {
+    return false;
+  }
+  if (call->name() == "not" && call->inputs().size() == 1) {
+    call = dynamic_cast<const core::CallTypedExpr*>(call->inputs()[0].get());
+    if (!call || (call->name() != "equalto" && call->name() != "eq")) {
+      return false;
+    }
+  } else if (call->name() != "neq") {
+    return false;
+  }
+  const auto& inputs = call->inputs();
+  if (inputs.size() != 2 || inputs[0]->type() != inputs[1]->type() ||
+      (inputs[0]->type() != INTEGER() && inputs[0]->type() != BIGINT())) {
+    return false;
+  }
+  return std::all_of(inputs.begin(), inputs.end(), [](const auto& input) {
+    const auto* field =
+        dynamic_cast<const core::FieldAccessTypedExpr*>(input.get());
+    return field && field->isInputColumn();
+  });
+}
+
 template <typename T>
 T* initBuffer(BufferPtr& buffer, vector_size_t size, memory::MemoryPool* pool) {
   VELOX_CHECK(!buffer || buffer->isMutable());
@@ -260,6 +286,10 @@ void HashProbe::initializeFilter(
   }
 
   filterInputType_ = ROW(std::move(names), std::move(types));
+  useNotEqualProbe_ = !nullAware_ && !nullAsValue_ &&
+      (isLeftSemiFilterJoin(joinType_) || isAntiJoin(joinType_)) &&
+      filterInputProjections_.size() == 1 &&
+      filterTableProjections_.size() == 1 && isIntegralNotEqual(filter);
 }
 
 void HashProbe::maybeSetupInputSpiller(
@@ -1185,6 +1215,56 @@ void HashProbe::processRightSemiNoFilter(bool emptyBuildSide) {
   input_ = nullptr;
 }
 
+template <typename T>
+RowVectorPtr HashProbe::probeNotEqual(const VectorPtr& probe) {
+  const auto column =
+      table_->rows()->columnAt(filterTableProjections_[0].inputChannel);
+  const auto nextOffset =
+      table_->hasDuplicateKeys() ? table_->rows()->nextOffset() : 0;
+  const DecodedVector values(*probe, activeRows_);
+  auto mapping =
+      initializeRowNumberMapping(outputRowMapping_, input_->size(), pool());
+  const bool anti = isAntiJoin(joinType_);
+  vector_size_t numPassed{0};
+
+  // For anti joins lookup rows include misses with null hit pointers. For
+  // semi joins they can be sparse and hits outside this set are undefined.
+  uint64_t visited{0};
+  for (auto row : lookup_->rows) {
+    auto* hit = lookup_->hits[row];
+    bool found = false;
+    if (hit && !values.isNullAt(row)) {
+      const auto value = values.valueAt<T>(row);
+      while (hit) {
+        if (!RowContainer::isNullAt(hit, column) &&
+            value != folly::loadUnaligned<T>(hit + column.offset())) {
+          found = true;
+          break;
+        }
+        if (!nextOffset) {
+          break;
+        }
+        if (++visited % kBatchSize == 0 &&
+            operatorCtx_->task()->isCancelled()) {
+          return nullptr;
+        }
+        hit = folly::loadUnaligned<char*>(hit + nextOffset);
+      }
+    }
+    if (found != anti) {
+      mapping[numPassed++] = row;
+    }
+  }
+
+  addRuntimeStat(
+      std::string(HashProbeStatNames::kNotEqualProbeRows),
+      RuntimeCounter(lookup_->rows.size()));
+  auto output =
+      numPassed ? Operator::fillOutput(numPassed, outputRowMapping_) : nullptr;
+  input_ = nullptr;
+  return output;
+}
+
 RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
   if (isFinished()) {
     return nullptr;
@@ -1268,6 +1348,19 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
       !filter_ && isRightSemiFilterJoin(joinType_);
 
   const bool emptyTable = (table_->numDistinct() == 0);
+
+  // A single passing hit decides the result. Leave lazy loading, reclaim
+  // and partially consumed batches to the resumable result iterator.
+  if (useNotEqualProbe_ && !emptyTable && !toSpillOutput &&
+      resultIter_->lastRowIndex == 0) {
+    const auto& probe =
+        input_->childAt(filterInputProjections_[0].inputChannel);
+    if (!isLazyNotLoaded(*probe)) {
+      return probe->typeKind() == TypeKind::INTEGER
+          ? probeNotEqual<int32_t>(probe)
+          : probeNotEqual<int64_t>(probe);
+    }
+  }
 
   if (isRightSemiFilterJoinNoFilter) {
     processRightSemiNoFilter(emptyTable);

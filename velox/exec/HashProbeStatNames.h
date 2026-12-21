@@ -36,6 +36,9 @@ struct HashProbeStatNames {
   static constexpr std::string_view kBloomFilterBypassed =
       "bloomFilterBypassed";
 
+  /// Number of semi or anti join rows checked directly for a <> match.
+  static constexpr std::string_view kNotEqualProbeRows = "notEqualProbeRows";
+
   /// Number of rows bypassed via dynamic filter replacement.
   static constexpr std::string_view kReplacedWithDynamicFilterRows =
       "replacedWithDynamicFilterRows";

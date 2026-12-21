@@ -142,6 +142,10 @@ class HashProbe : public Operator {
       const RowTypePtr& probeType,
       const RowTypePtr& tableType);
 
+  // Evaluates a direct integer <> filter while traversing the hash hits.
+  template <typename T>
+  RowVectorPtr probeNotEqual(const VectorPtr& probe);
+
   // Setup 'resultIter_'.
   void initializeResultIter();
 
@@ -475,6 +479,7 @@ class HashProbe : public Operator {
 
   // Join filter.
   std::unique_ptr<ExprSet> filter_;
+  bool useNotEqualProbe_{false};
 
   std::vector<VectorPtr> filterResult_;
   DecodedVector decodedFilterResult_;

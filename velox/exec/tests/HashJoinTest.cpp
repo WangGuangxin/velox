@@ -1236,6 +1236,52 @@ TEST_P(MultiThreadedHashJoinTest, leftSemiJoinFilterWithExtraFilter) {
   }
 }
 
+TEST_P(HashJoinTest, integralNotEqualProbe) {
+  const auto test = [&]<typename T>() {
+    auto probe = makeRowVector(
+        {"t0", "t1", "id"},
+        {makeNullableFlatVector<int32_t>({1, 1, 2, 2, 3, 4, std::nullopt}),
+         makeNullableFlatVector<T>({1, std::nullopt, 2, 3, 4, 5, 6}),
+         makeFlatVector<int32_t>({0, 1, 2, 3, 4, 5, 6})});
+    auto build = makeRowVector(
+        {"u0", "u1"},
+        {makeFlatVector<int32_t>({1, 1, 1, 2, 2, 3}),
+         makeNullableFlatVector<T>({1, 2, std::nullopt, 2, 2, std::nullopt})});
+    for (auto joinType :
+         {core::JoinType::kLeftSemiFilter, core::JoinType::kAnti}) {
+      auto ids = joinType == core::JoinType::kAnti
+          ? makeFlatVector<int32_t>({1, 2, 4, 5, 6})
+          : makeFlatVector<int32_t>({0, 3});
+      for (const auto& [filter, direct] :
+           {std::pair{"t1 <> u1", true},
+            std::pair{"not(u1 = t1)", true},
+            std::pair{"t1 + 0 <> u1", false}}) {
+        SCOPED_TRACE(filter);
+        PlanBuilder builder;
+        auto plan = builder.newPlan()
+                        .values(probe)
+                        .hashJoin(
+                            {"t0"},
+                            {"u0"},
+                            builder.newPlan().values(build).planNode(),
+                            filter,
+                            {"id"},
+                            joinType)
+                        .planNode();
+        auto task = AssertQueryBuilder(plan).assertResults(
+            makeRowVector({"id"}, {ids}));
+        auto rows =
+            getOperatorRuntimeStats(
+                task, 1, std::string(HashProbeStatNames::kNotEqualProbeRows))
+                .sum;
+        EXPECT_EQ(direct, rows > 0);
+      }
+    }
+  };
+  test.operator()<int32_t>();
+  test.operator()<int64_t>();
+}
+
 TEST_P(MultiThreadedHashJoinTest, rightSemiJoinFilter) {
   HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
       .numDrivers(numDrivers_)
