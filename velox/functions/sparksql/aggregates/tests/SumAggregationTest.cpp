@@ -415,6 +415,29 @@ TEST_F(SumAggregationTest, decimalGlobalSumOverflow) {
   longDecimalInput.emplace_back(DecimalUtil::kLongDecimalMin);
   longDecimalInput.emplace_back(-1);
   decimalGlobalSumOverflow(longDecimalInput, {std::nullopt});
+
+  // Reach the exact int128_t minimum mid-accumulation and continue adding a
+  // negative value without undefined negation of int128_t::min().
+  const int128_t complementToInt128Min =
+      std::numeric_limits<int128_t>::min() - DecimalUtil::kLongDecimalMin;
+  decimalGlobalSumOverflow(
+      {DecimalUtil::kLongDecimalMin, complementToInt128Min, -1},
+      {std::nullopt});
+
+  auto singleBatch = makeRowVector({makeNullableFlatVector<int128_t>(
+      {DecimalUtil::kLongDecimalMin,
+       complementToInt128Min,
+       -1,
+       DecimalUtil::kLongDecimalMax,
+       1},
+      DECIMAL(38, 0))});
+  AssertQueryBuilder(
+      PlanBuilder()
+          .values({singleBatch})
+          .singleAggregation({}, {"spark_sum(c0)"})
+          .planNode())
+      .assertResults(makeRowVector({makeNullableFlatVector<int128_t>(
+          {complementToInt128Min}, DECIMAL(38, 0))}));
 }
 
 TEST_F(SumAggregationTest, decimalGroupBySumOverflow) {
