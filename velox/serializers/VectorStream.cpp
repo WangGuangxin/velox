@@ -144,6 +144,74 @@ VectorStream::VectorStream(
   initializeFlatStream(vector, initialNumRows);
 }
 
+void VectorStream::appendUnitLengths(int32_t count) {
+  VELOX_CHECK_LE(
+      static_cast<int64_t>(totalLength_) + count,
+      std::numeric_limits<int32_t>::max(),
+      "Serialized page exceeds 2GB");
+  constexpr int32_t kBatchSize = 64;
+  int32_t offsets[kBatchSize];
+  while (count > 0) {
+    const auto batchSize = std::min(count, kBatchSize);
+    for (int32_t i = 0; i < batchSize; ++i) {
+      offsets[i] = totalLength_ + i + 1;
+    }
+    lengths_.append<int32_t>(folly::Range<const int32_t*>(offsets, batchSize));
+    totalLength_ += batchSize;
+    count -= batchSize;
+  }
+}
+
+void VectorStream::appendFlatStringRanges(
+    const StringView* values,
+    const uint64_t* rawNulls,
+    folly::Range<const IndexRange*> ranges) {
+  constexpr int32_t kBatchSize = 64;
+  int32_t offsets[kBatchSize];
+  int32_t count{0};
+  int32_t nonNullCount{0};
+  uint64_t valid{0};
+  auto flushOffsets = [&] {
+    if (rawNulls == nullptr) {
+      appendNonNull(count);
+    } else {
+      appendNulls(&valid, 0, count, nonNullCount);
+    }
+    lengths_.append<int32_t>(folly::Range<const int32_t*>(offsets, count));
+    count = 0;
+    nonNullCount = 0;
+    valid = 0;
+  };
+
+  for (const auto& range : ranges) {
+    const auto end = range.begin + range.size;
+    for (auto row = range.begin; row < end; ++row) {
+      if (rawNulls == nullptr || !bits::isBitNull(rawNulls, row)) {
+        const auto& value = values[row];
+        const int64_t totalLength =
+            static_cast<int64_t>(totalLength_) + value.size();
+        VELOX_CHECK_LE(
+            totalLength,
+            std::numeric_limits<int32_t>::max(),
+            "Serialized page exceeds 2GB");
+        totalLength_ = static_cast<int32_t>(totalLength);
+        values_.appendStringView(value);
+        if (rawNulls != nullptr) {
+          valid |= uint64_t{1} << count;
+          ++nonNullCount;
+        }
+      }
+      offsets[count++] = totalLength_;
+      if (count == kBatchSize) {
+        flushOffsets();
+      }
+    }
+  }
+  if (count > 0) {
+    flushOffsets();
+  }
+}
+
 void VectorStream::appendNulls(
     const uint64_t* nulls,
     int32_t begin,

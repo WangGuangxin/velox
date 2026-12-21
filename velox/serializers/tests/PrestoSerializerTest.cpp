@@ -2814,6 +2814,63 @@ TEST_F(PrestoSerializerTest, appendStringPast2GBOffset) {
       asRowType(rowVector->type()), rowVector->size(), &arena, &options);
   VELOX_ASSERT_THROW(
       serializer->append(rowVector), "Serialized page exceeds 2GB");
+
+  StreamArena rangeArena(pool_.get());
+  auto rangeSerializer = serde_->createIterativeSerializer(
+      asRowType(rowVector->type()), rowVector->size(), &rangeArena, &options);
+  IndexRange range{0, rowVector->size()};
+  Scratch scratch;
+  VELOX_ASSERT_THROW(
+      rangeSerializer->append(
+          rowVector, folly::Range<const IndexRange*>(&range, 1), scratch),
+      "Serialized page exceeds 2GB");
+}
+
+TEST_P(PrestoSerializerTest, flatStringAndNonNullRowRanges) {
+  constexpr vector_size_t kSize = 150;
+  auto nullableStrings = makeFlatVector<std::string>(
+      kSize,
+      [](auto row) {
+        return fmt::format("val_{}_{}", row, std::string(row % 20, 'x'));
+      },
+      nullEvery(7));
+  auto denseStrings = makeFlatVector<std::string>(
+      kSize, [](auto row) { return fmt::format("s_{}", row); });
+  auto nestedRow = makeRowVector(
+      {"a", "b", "c"},
+      {nullableStrings,
+       denseStrings,
+       makeFlatVector<int64_t>(kSize, [](auto row) { return row * 10; })});
+  auto input = makeRowVector({nestedRow, nullableStrings, denseStrings});
+
+  std::vector<IndexRange> ranges{{5, 70}, {10, 40}, {80, 65}};
+  std::ostringstream out;
+  serialize(
+      input,
+      &out,
+      nullptr,
+      folly::Range<const IndexRange*>(ranges.data(), ranges.size()));
+  auto deserialized = deserialize(asRowType(input->type()), out.str(), nullptr);
+
+  std::vector<vector_size_t> expectedIndices;
+  for (const auto& range : ranges) {
+    for (vector_size_t i = 0; i < range.size; ++i) {
+      expectedIndices.push_back(range.begin + i);
+    }
+  }
+  auto indicesBuffer = allocateIndices(expectedIndices.size(), pool_.get());
+  std::memcpy(
+      indicesBuffer->asMutable<vector_size_t>(),
+      expectedIndices.data(),
+      expectedIndices.size() * sizeof(vector_size_t));
+  auto expected = makeRowVector(
+      {BaseVector::wrapInDictionary(
+           nullptr, indicesBuffer, expectedIndices.size(), nestedRow),
+       BaseVector::wrapInDictionary(
+           nullptr, indicesBuffer, expectedIndices.size(), nullableStrings),
+       BaseVector::wrapInDictionary(
+           nullptr, indicesBuffer, expectedIndices.size(), denseStrings)});
+  assertEqualVectors(deserialized, expected);
 }
 
 // A row of 4GB or more saturates its estimate instead of wrapping to a small

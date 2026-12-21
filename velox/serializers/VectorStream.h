@@ -119,6 +119,16 @@ class VectorStream {
     lengths_.appendOne<int32_t>(totalLength_);
   }
 
+  // Writes the cumulative offsets for 'count' consecutive unit lengths.
+  void appendUnitLengths(int32_t count);
+
+  // Writes selected flat strings in row order, including repeated ranges
+  // and zero offsets for nulls.
+  void appendFlatStringRanges(
+      const StringView* values,
+      const uint64_t* rawNulls,
+      folly::Range<const IndexRange*> ranges);
+
   void appendNulls(
       const uint64_t* nulls,
       int32_t begin,
