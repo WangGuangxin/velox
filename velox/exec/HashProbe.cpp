@@ -1339,6 +1339,14 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
           }
         }
       }
+    } else if (isLeftSemiFilterJoin(joinType_) && !filter_) {
+      // Each probe row is emitted at most once. The first hash hit is
+      // sufficient when there is no residual filter.
+      for (auto row : lookup_->rows) {
+        if (lookup_->hits[row] != nullptr) {
+          mapping[numOut++] = row;
+        }
+      }
     } else if (isCountingAntiJoin(joinType_)) {
       // Counting anti-join: emit row if no match or count has reached zero.
       // Decrement count on match.

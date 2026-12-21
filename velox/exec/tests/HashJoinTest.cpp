@@ -1120,6 +1120,23 @@ TEST_P(MultiThreadedHashJoinTest, leftSemiJoinFilter) {
       .joinOutputLayout({"t_k2"})
       .referenceQuery("SELECT t_k2 FROM t WHERE t_k1 IN (SELECT u_k1 FROM u)")
       .run();
+
+  // Exercise unfiltered left semi join when build deduplication is abandoned
+  // and duplicate build keys remain in chains.
+  HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+      .numDrivers(numDrivers_)
+      .parallelizeJoinBuildRows(parallelBuildSideRowsEnabled_)
+      .config(core::QueryConfig::kAbandonDedupHashMapMinPct, "0")
+      .probeType(probeType_)
+      .probeVectors(174, 5)
+      .probeKeys({"t_k1"})
+      .buildType(buildType_)
+      .buildVectors(133, 4)
+      .buildKeys({"u_k1"})
+      .joinType(core::JoinType::kLeftSemiFilter)
+      .joinOutputLayout({"t_k2"})
+      .referenceQuery("SELECT t_k2 FROM t WHERE t_k1 IN (SELECT u_k1 FROM u)")
+      .run();
 }
 
 TEST_P(MultiThreadedHashJoinTest, leftSemiJoinFilterWithEmptyBuild) {
