@@ -636,6 +636,12 @@ From floating-point types
 Casting a floating-point value to a decimal of given precision and scale is
 allowed. Supported types are real and double.
 
+``REAL`` inputs are widened to ``DOUBLE`` before conversion. Finite values are
+converted from the shortest decimal representation that round-trips to the
+``DOUBLE`` (matching Java 19+'s ``Double.toString`` and ``CAST`` to ``STRING``)
+and rounded once with ``HALF_UP`` to the target scale. On Java 18 and earlier,
+Spark can produce different digits for some values such as ``1.0E23``.
+
 When ANSI mode is enabled, casting a value that overflows the target precision
 and scale or is not finite throws an error. Otherwise, such casts return NULL.
 

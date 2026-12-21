@@ -115,6 +115,18 @@ class SparkCastHooks : public exec::CastHooks {
 
   bool decimalToFloatHighPrecisionCastEnabled() const override;
 
+  /// Routes DOUBLE and widened REAL to DECIMAL casts through
+  /// castDoubleToDecimal.
+  bool hasDoubleToDecimalCast() const override {
+    return true;
+  }
+
+  /// Rounds the shortest decimal representation of 'value' (matching Java 19+'s
+  /// Double.toString) once to 'scale' with HALF_UP, as Spark's Decimal(double)
+  /// does. REAL inputs are widened to DOUBLE before calling this hook.
+  Expected<int128_t> castDoubleToDecimal(double value, int precision, int scale)
+      const override;
+
   exec::PolicyType getPolicy() const override;
 
   // Spark supports TIMESTAMP_UTC casts.

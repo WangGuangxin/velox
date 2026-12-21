@@ -377,6 +377,29 @@ void CastExpr::applyFloatingPointToDecimalCastKernel(
   auto rawResults =
       result->asUnchecked<FlatVector<TOutput>>()->mutableRawValues();
   const auto toPrecisionScale = getDecimalPrecisionScale(*toType);
+  auto handleError = [&](vector_size_t row, const Status& status) {
+    if (setNullInResultAtError()) {
+      result->setNull(row, true);
+    } else {
+      context.setVeloxExceptionError(
+          row, makeBadCastException(toType, input, row, status.message()));
+    }
+  };
+
+  if (hooks_->hasDoubleToDecimalCast()) {
+    applyToSelectedNoThrowLocal(context, rows, result, [&](vector_size_t row) {
+      const auto hookResult = hooks_->castDoubleToDecimal(
+          static_cast<double>(floatingInput->valueAt(row)),
+          toPrecisionScale.first,
+          toPrecisionScale.second);
+      if (hookResult.hasValue()) {
+        rawResults[row] = static_cast<TOutput>(hookResult.value());
+      } else {
+        handleError(row, hookResult.error());
+      }
+    });
+    return;
+  }
 
   applyToSelectedNoThrowLocal(context, rows, result, [&](vector_size_t row) {
     TOutput output;
@@ -388,12 +411,7 @@ void CastExpr::applyFloatingPointToDecimalCastKernel(
     if (status.ok()) {
       rawResults[row] = output;
     } else {
-      if (setNullInResultAtError()) {
-        result->setNull(row, true);
-      } else {
-        context.setVeloxExceptionError(
-            row, makeBadCastException(toType, input, row, status.message()));
-      }
+      handleError(row, status);
     }
   });
 }

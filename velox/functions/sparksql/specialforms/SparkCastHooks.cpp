@@ -16,14 +16,20 @@
 
 #include "velox/functions/sparksql/specialforms/SparkCastHooks.h"
 
+#include <charconv>
 #include <cmath>
 #include <exception>
+#include <iterator>
+
+#include <fmt/compile.h>
+#include <fmt/format.h>
 
 #include "velox/common/EnumDefine.h"
 #include "velox/common/base/VeloxException.h"
 #include "velox/functions/lib/string/StringImpl.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/TimestampUtils.h"
+#include "velox/type/DecimalUtil.h"
 #include "velox/type/TimestampConversion.h"
 #include "velox/type/Type.h"
 #include "velox/type/tz/TimeZoneMap.h"
@@ -163,6 +169,100 @@ Expected<Timestamp> SparkCastHooks::castBooleanToTimestamp(bool val) const {
 
 bool SparkCastHooks::decimalToFloatHighPrecisionCastEnabled() const {
   return SparkQueryConfig{config_}.decimalToFloatHighPrecisionCastEnabled();
+}
+
+Expected<int128_t> SparkCastHooks::castDoubleToDecimal(
+    double value,
+    int precision,
+    int scale) const {
+  if (!std::isfinite(value)) {
+    return folly::makeUnexpected(
+        Status::UserError("The input value should be finite."));
+  }
+
+  const auto overflow = [] {
+    return folly::makeUnexpected(Status::UserError("Result overflows."));
+  };
+
+  const double magnitude = std::abs(value);
+  if (magnitude < 1e-39) {
+    // Strictly below half of 10^-38, so HALF_UP rounds to zero for every valid
+    // decimal scale (<= 38). Also handles 0.0, -0.0, and subnormals.
+    return int128_t{0};
+  }
+  if (magnitude >= 1e39) {
+    // Strictly above 10^38, so it overflows every valid decimal precision
+    // (<= 38).
+    return overflow();
+  }
+
+  // Format with fmt's shortest round-trip representation (Dragonbox), which
+  // matches Java 19+'s Double.toString (Schubfach) for every normal double.
+  fmt::basic_memory_buffer<char, 32> buffer;
+  fmt::format_to(std::back_inserter(buffer), FMT_COMPILE("{}"), magnitude);
+  const std::string_view formatted{buffer.data(), buffer.size()};
+
+  // Parse 'formatted' (digits[.digits][e[+-]digits]) as unscaled * 10^exponent.
+  int128_t unscaled{0};
+  int32_t exponent{0};
+  int32_t numDigits{0};
+  bool afterPoint{false};
+  size_t position{0};
+  for (; position < formatted.size() && formatted[position] != 'e';
+       ++position) {
+    const char character = formatted[position];
+    if (character == '.') {
+      afterPoint = true;
+      continue;
+    }
+    if (afterPoint) {
+      --exponent;
+    }
+    if (unscaled != 0 || character != '0') {
+      ++numDigits;
+    }
+    VELOX_CHECK_LE(numDigits, LongDecimalType::kMaxPrecision, "{}", formatted);
+    unscaled = unscaled * 10 + (character - '0');
+  }
+  if (position < formatted.size()) {
+    ++position;
+    if (formatted[position] == '+') {
+      ++position;
+    }
+    int32_t explicitExponent{0};
+    const auto* end = formatted.data() + formatted.size();
+    const auto [parsedEnd, errorCode] =
+        std::from_chars(formatted.data() + position, end, explicitExponent);
+    VELOX_CHECK(
+        errorCode == std::errc(), "Failed to parse exponent: {}", formatted);
+    VELOX_CHECK_EQ(parsedEnd, end, "Failed to parse exponent: {}", formatted);
+    exponent += explicitExponent;
+  }
+
+  constexpr int32_t kMaxPrecision = LongDecimalType::kMaxPrecision;
+  const int32_t shift = scale + exponent;
+  int128_t result{0};
+  if (shift >= 0) {
+    if (shift > kMaxPrecision ||
+        __builtin_mul_overflow(
+            unscaled, DecimalUtil::kPowersOfTen[shift], &result)) {
+      return overflow();
+    }
+  } else if (-shift > kMaxPrecision) {
+    // 'unscaled' has at most kMaxPrecision digits, so it is below half of
+    // 10^-shift.
+    result = 0;
+  } else {
+    const int128_t divisor = DecimalUtil::kPowersOfTen[-shift];
+    result = unscaled / divisor;
+    if (unscaled % divisor >= divisor / 2) {
+      ++result;
+    }
+  }
+  if (result >= DecimalUtil::kPowersOfTen[precision]) {
+    return overflow();
+  }
+  return value < 0 ? -result : result;
 }
 
 Expected<int32_t> SparkCastHooks::castStringToDate(

@@ -196,6 +196,26 @@ class SparkCastExprTest : public functions::test::CastBaseTest {
     assertCast("spark_legacy_cast", toType, input, error);
   }
 
+  // Checks that constant folding of casting literal 'value' of 'fromType' to
+  // 'expected->type()' produces 'expected' in every Spark cast mode.
+  void testConstantCast(
+      const TypePtr& fromType,
+      const Variant& value,
+      const VectorPtr& expected) {
+    const auto row = makeRowVector({makeFlatVector<int32_t>({0})});
+    const auto literal =
+        std::make_shared<const core::ConstantTypedExpr>(fromType, value);
+    for (const bool ansi : {false, true}) {
+      setAnsiSupport(ansi);
+      for (const std::string castName :
+           {"cast", "try_cast", "spark_ansi_cast", "spark_legacy_cast"}) {
+        auto cast = std::make_shared<const core::CallTypedExpr>(
+            expected->type(), castName, literal);
+        assertEqualVectors(expected, evaluate(cast, row));
+      }
+    }
+  }
+
   // Returns a string of 'numZeros' zeros, used to build long decimal values.
   static std::string zeros(uint32_t numZeros) {
     return std::string(numZeros, '0');
@@ -673,6 +693,8 @@ TEST_F(SparkCastExprTest, realToDecimal) {
        10.05,
        9.95,
        -2.12345});
+  // Spark widens the float to double before the cast, so the binary error of
+  // the float shows up in the result: 99999.9f is 99999.8984375.
   testAllModes(
       input,
       makeFlatVector<int64_t>(
@@ -681,7 +703,7 @@ TEST_F(SparkCastExprTest, realToDecimal) {
            -10'000,
            0,
            1'000'000,
-           999'999'000,
+           999'998'984,
            100'300,
            100'500,
            99'500,
@@ -690,31 +712,31 @@ TEST_F(SparkCastExprTest, realToDecimal) {
   testAllModes(
       input,
       makeFlatVector<int128_t>(
-          {HugeInt::parse("-333303" + zeros(16)),
-           HugeInt::parse("-222202" + zeros(16)),
+          {HugeInt::parse("-3333030029296875000000"),
+           HugeInt::parse("-2222020019531250000000"),
            -1'000'000'000'000'000'000,
            0,
            HugeInt::parse("100" + zeros(18)),
-           HugeInt::parse("999999" + zeros(17)),
-           HugeInt::parse("1003" + zeros(16)),
-           HugeInt::parse("1005" + zeros(16)),
-           HugeInt::parse("995" + zeros(16)),
-           -2'123'450'000'000'000'000},
+           HugeInt::parse("99999898437500000000000"),
+           HugeInt::parse("10029999732971191000"),
+           HugeInt::parse("10050000190734863000"),
+           HugeInt::parse("9949999809265137000"),
+           -2'123'450'040'817'260'700},
           DECIMAL(38, 18)));
   testAllModes(
       input,
       makeFlatVector<int128_t>(
-          {-33'330, -22'220, -10, 0, 1'000, 999'999, 100, 101, 100, -21},
+          {-33'330, -22'220, -10, 0, 1'000, 999'999, 100, 101, 99, -21},
           DECIMAL(20, 1)));
   testAllModes(
       makeNullableFlatVector<float>(
           {0.134567, 0.000015, 0.000001, 0.999999, 0.123456, std::nullopt}),
       makeNullableFlatVector<int128_t>(
-          {134'567'000'000'000'000,
-           15'000'000'000'000,
-           1'000'000'000'000,
-           999'999'000'000'000'000,
-           123'456'000'000'000'000,
+          {134'567'007'422'447'200,
+           14'999'999'621'068,
+           999'999'997'475,
+           999'998'986'721'038'800,
+           123'456'001'281'738'280,
            std::nullopt},
           DECIMAL(38, 18)));
 
@@ -722,6 +744,17 @@ TEST_F(SparkCastExprTest, realToDecimal) {
   testAllModes(
       makeConstant<float>(std::numeric_limits<float>::min(), 1),
       makeConstant<int128_t>(0, 1, DECIMAL(38, 2)));
+
+  // 0.1f widened to double is 0.10000000149011612.
+  testAllModes(
+      makeFlatVector<float>({0.1f, -0.1f}),
+      makeFlatVector<int64_t>(
+          {100'000'001'490'116'120, -100'000'001'490'116'120},
+          DECIMAL(18, 18)));
+  testConstantCast(
+      REAL(),
+      variant(0.1f),
+      makeConstant<int64_t>(100'000'001'490'116'120, 1, DECIMAL(18, 18)));
 
   testFloatToDecimalFailures<float>();
 }
@@ -794,6 +827,79 @@ TEST_F(SparkCastExprTest, doubleToDecimal) {
   testAllModes(
       makeConstant<double>(std::numeric_limits<double>::min(), 1),
       makeConstant<int128_t>(0, 1, DECIMAL(38, 2)));
+
+  // Spark rounds Double.toString of the input once, with HALF_UP. Rounding
+  // to 15 significant digits first would turn 2570.115990153847 into
+  // 2570.11599015385 and then into 2570.1159901539.
+  testAllModes(
+      makeFlatVector<double>(
+          {2570.115990153847,
+           -2570.115990153847,
+           2342.1450521354495,
+           2570.11599015385,
+           0.125,
+           -0.125}),
+      makeFlatVector<int64_t>(
+          {25'701'159'901'538,
+           -25'701'159'901'538,
+           23'421'450'521'354,
+           25'701'159'901'539,
+           1'250'000'000,
+           -1'250'000'000},
+          DECIMAL(15, 10)));
+  testAllModes(
+      makeFlatVector<double>({1.2344499999999998, -1.2344499999999998}),
+      makeFlatVector<int64_t>({12'344, -12'344}, DECIMAL(15, 4)));
+  testAllModes(
+      makeFlatVector<double>(
+          {2570.115990153847, 0.125, -0.125, 1.5e-7, 1.0e20, -0.0}),
+      makeFlatVector<int128_t>(
+          {257'012, 13, -13, 0, HugeInt::parse("1" + zeros(22)), 0},
+          DECIMAL(30, 2)));
+
+  // Shortest round-trip digits match Java 19+'s Double.toString and CAST to
+  // VARCHAR, including 1.0e23 and 2^55.
+  testAllModes(
+      makeFlatVector<double>(
+          {1.0e23, 36'028'797'018'963'968.0, 9.999999999999998e37}),
+      makeFlatVector<int128_t>(
+          {HugeInt::parse("1" + zeros(23)),
+           36'028'797'018'963'970,
+           HugeInt::parse("9999999999999998" + zeros(22))},
+          DECIMAL(38, 0)));
+
+  // Tiny values around half of 10^-38 and subnormals.
+  testAllModes(
+      makeFlatVector<double>(
+          {5.0e-39,
+           -5.0e-39,
+           4.999999999999999e-39,
+           std::numeric_limits<double>::denorm_min()}),
+      makeFlatVector<int128_t>({1, -1, 0, 0}, DECIMAL(38, 38)));
+
+  // Values that fit before rounding, and values whose HALF_UP carry overflows
+  // the target precision.
+  testAllModes(
+      makeFlatVector<double>({9.994, -9.994}),
+      makeFlatVector<int64_t>({999, -999}, DECIMAL(3, 2)));
+  for (const auto& [value, decimalType] :
+       std::vector<std::pair<double, TypePtr>>{
+           {9.995, DECIMAL(3, 2)},
+           {-9.995, DECIMAL(3, 2)},
+           {1.0e38, DECIMAL(38, 0)},
+           {-1.0e38, DECIMAL(38, 0)},
+       }) {
+    SCOPED_TRACE(value);
+    testInvalid(
+        makeFlatVector<double>({value}),
+        decimalType,
+        fmt::format("to {}. Result overflows.", decimalType->toString()));
+  }
+
+  testConstantCast(
+      DOUBLE(),
+      variant(1.2344499999999998),
+      makeConstant<int64_t>(12'344, 1, DECIMAL(15, 4)));
 
   testFloatToDecimalFailures<double>();
 }
