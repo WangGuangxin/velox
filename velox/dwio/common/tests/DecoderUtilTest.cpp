@@ -515,6 +515,81 @@ TEST_F(DecoderUtilTest, fixedWidthScanMemcpyFastPath) {
   ASSERT_EQ(numValues, kSize);
 }
 
+TEST_F(DecoderUtilTest, fixedWidthScanIsNotNull) {
+  constexpr int32_t kDataSize = 40;
+  std::vector<int64_t> data(kDataSize);
+  for (int32_t i = 0; i < kDataSize; ++i) {
+    data[i] = 100 + i;
+  }
+
+  // Dense and sparse row sets, with and without scatter rows and filter-only
+  // mode, across multi-chunk input buffers.
+  {
+    std::vector<int32_t> denseRows(20);
+    std::iota(denseRows.begin(), denseRows.end(), 5);
+    std::vector<int32_t> scatterRows(20);
+    for (int32_t i = 0; i < 20; ++i) {
+      scatterRows[i] = 10 + 2 * i;
+    }
+    std::vector<int64_t> values(20, -1);
+    std::vector<int32_t> hits(20, -1);
+    SeekableArrayInputStream input(
+        reinterpret_cast<const uint8_t*>(data.data()),
+        data.size() * sizeof(int64_t),
+        7 * sizeof(int64_t));
+    const char* bufferStart{nullptr};
+    const char* bufferEnd{nullptr};
+    common::IsNotNull filter;
+    NoHook noHook;
+    int32_t numValues{0};
+    fixedWidthScan<int64_t, false, true>(
+        {denseRows.data(), static_cast<size_t>(denseRows.size())},
+        scatterRows.data(),
+        values.data(),
+        hits.data(),
+        numValues,
+        input,
+        bufferStart,
+        bufferEnd,
+        filter,
+        noHook);
+    ASSERT_EQ(numValues, 20);
+    EXPECT_THAT(hits, testing::ElementsAreArray(scatterRows));
+    for (int32_t i = 0; i < 20; ++i) {
+      EXPECT_EQ(values[i], data[denseRows[i]]);
+    }
+  }
+
+  {
+    std::vector<int32_t> sparseRows{1, 4, 7, 12, 19, 25, 31, 38};
+    std::vector<int64_t> values(sparseRows.size(), -1);
+    std::vector<int32_t> hits(sparseRows.size(), -1);
+    SeekableArrayInputStream input(
+        reinterpret_cast<const uint8_t*>(data.data()),
+        data.size() * sizeof(int64_t),
+        9 * sizeof(int64_t));
+    const char* bufferStart{nullptr};
+    const char* bufferEnd{nullptr};
+    common::IsNotNull filter;
+    NoHook noHook;
+    int32_t numValues{0};
+    fixedWidthScan<int64_t, true, false>(
+        {sparseRows.data(), sparseRows.size()},
+        nullptr,
+        values.data(),
+        hits.data(),
+        numValues,
+        input,
+        bufferStart,
+        bufferEnd,
+        filter,
+        noHook);
+    ASSERT_EQ(numValues, static_cast<int32_t>(sparseRows.size()));
+    EXPECT_THAT(hits, testing::ElementsAreArray(sparseRows));
+    EXPECT_THAT(values, testing::ElementsAre(-1, -1, -1, -1, -1, -1, -1, -1));
+  }
+}
+
 namespace {
 
 using ::testing::ElementsAre;
