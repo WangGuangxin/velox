@@ -16,6 +16,7 @@
 
 #include "velox/dwio/parquet/reader/PageReader.h"
 
+#include <gmock/gmock.h>
 #include <thrift/lib/cpp2/protocol/Serializer.h>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/parquet/common/ParquetRuntimeStats.h"
@@ -436,6 +437,98 @@ TEST_F(ParquetPageReaderTest, dictionaryByteSizeOverflow) {
       CompressionKind::CompressionKind_NONE);
   VELOX_ASSERT_THROW(
       pageReader->skip(0), "Dictionary byte size overflow: 1073741825 * 4");
+}
+
+TEST_F(ParquetPageReaderTest, singletonListLengthsAndNulls) {
+  // Build a V1 data page for an optional top-level list of required INT32
+  // (maxRepeat = 1, maxDefine = 2):
+  // - 11 singleton lists ([x]): rep = 0, def = 2
+  // - 1 two-element list ([x, y]): (rep = 0, def = 2), (rep = 1, def = 2)
+  // - 1 empty list ([]): rep = 0, def = 1
+  // - 1 null list (NULL): rep = 0, def = 0
+  // Total = 15 level entries, 12 leaf INT32 values.
+  //
+  // Repetition levels (bit-width 1): 11 zeros, 1 zero, 1 one, 2 zeros ->
+  // bit-packed header ((2 << 1) | 1) = 0x05 covering 16 values (1 header byte
+  // + 2 payload bytes: bits 0..11 = 0, bit 12 = 1, bits 13..15 = 0 -> 0x00,
+  // 0x10).
+  const std::string repBytes("\x03\x00\x00\x00\x05\x00\x10", 7);
+  // Definition levels (bit-width 2):
+  // - RLE run of 13 twos: header (13 << 1) = 0x1a, value = 0x02
+  // - RLE run of 1 one: header (1 << 1) = 0x02, value = 0x01
+  // - RLE run of 1 zero: header (1 << 1) = 0x02, value = 0x00
+  const std::string defBytes("\x06\x00\x00\x00\x1a\x02\x02\x01\x02\x00", 10);
+  const std::string valueBytes(12 * sizeof(int32_t), '\0');
+  const std::string page = repBytes + defBytes + valueBytes;
+  const std::string chunk = serializePageHeader(createDataPageV1Header(
+                                page.size(), page.size(), /*numValues=*/15)) +
+      page;
+
+  auto type = std::make_shared<ParquetTypeWithId>(
+      INTEGER(),
+      std::vector<std::unique_ptr<dwio::common::TypeWithId>>{},
+      0,
+      0,
+      0,
+      "items",
+      thrift::Type::INT32,
+      std::nullopt,
+      std::nullopt,
+      /*maxRepeat=*/1,
+      /*maxDefine=*/2,
+      /*isOptional=*/false,
+      /*isRepeated=*/true);
+  PageReader reader(
+      std::make_unique<SeekableArrayInputStream>(chunk.data(), chunk.size()),
+      *leafPool_,
+      type,
+      CompressionKind_NONE,
+      chunk.size(),
+      pageReaderStats_,
+      nullptr);
+  reader.decodeRepDefs(14);
+  ASSERT_EQ(reader.repDefRange(), (std::pair<int32_t, int32_t>{0, 15}));
+
+  LevelInfo info(
+      /*nullSlotUsage=*/1,
+      /*defLevel=*/2,
+      /*repLevel=*/1,
+      /*repeatedAncestorDefLevel=*/0);
+
+  // Singleton slice [0, 11) with a non-zero nullsStartIndex preserves
+  // surrounding null bits and fills unit lengths directly.
+  {
+    std::vector<int32_t> lengths(12, -1);
+    uint64_t nulls{0};
+    constexpr int32_t kStartBit = 5;
+    const auto numLists = reader.getLengthsAndNulls(
+        LevelMode::kList, info, 0, 11, 11, lengths.data(), &nulls, kStartBit);
+    ASSERT_EQ(numLists, 11);
+    lengths.resize(numLists);
+    EXPECT_THAT(lengths, testing::ElementsAre(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1));
+    for (int32_t bit = 0; bit < 32; ++bit) {
+      const bool expectedValid = bit >= kStartBit && bit < kStartBit + 11;
+      EXPECT_EQ(bits::isBitSet(&nulls, bit), expectedValid) << bit;
+    }
+  }
+
+  // Full range [0, 15) contains a 2-element list, an empty list, and a null
+  // list, falling back to general level conversion.
+  {
+    std::vector<int32_t> lengths(16, -1);
+    uint64_t nulls{0};
+    const auto numLists = reader.getLengthsAndNulls(
+        LevelMode::kList, info, 0, 15, 15, lengths.data(), &nulls, 0);
+    ASSERT_EQ(numLists, 14);
+    lengths.resize(numLists);
+    EXPECT_THAT(
+        lengths,
+        testing::ElementsAre(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 0, 0));
+    for (int32_t i = 0; i < 13; ++i) {
+      EXPECT_FALSE(bits::isBitNull(&nulls, i)) << i;
+    }
+    EXPECT_TRUE(bits::isBitNull(&nulls, 13));
+  }
 }
 
 // Ensures the Snappy path validates the advertised uncompressed size against
