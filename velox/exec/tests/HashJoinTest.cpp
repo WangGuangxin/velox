@@ -105,6 +105,36 @@ TEST_P(MultiThreadedHashJoinTest, outOfJoinKeyColumnOrder) {
       .run();
 }
 
+TEST_P(HashJoinTest, denseFixedWidthBuild) {
+  constexpr vector_size_t kBuildSize = 128;
+  auto probe = makeRowVector(
+      {"t0", "t1"},
+      {makeFlatVector<int64_t>(
+           64, [](auto row) { return row * 3; }, nullEvery(11)),
+       makeFlatVector<int32_t>(64, [](auto row) { return row; })});
+  auto build = makeRowVector(
+      {"u0", "u1", "u2"},
+      {makeFlatVector<int64_t>(kBuildSize, [](auto row) { return row; }),
+       makeFlatVector<int32_t>(
+           kBuildSize, [](auto row) { return row * 10; }, nullEvery(7)),
+       makeFlatVector<double>(kBuildSize, [](auto row) { return row * 0.5; })});
+  createDuckDbTable("t", {probe});
+  createDuckDbTable("u", {build});
+
+  PlanBuilder builder;
+  auto plan = builder.newPlan()
+                  .values({probe})
+                  .hashJoin(
+                      {"t0"},
+                      {"u0"},
+                      builder.newPlan().values({build}).planNode(),
+                      "",
+                      {"t0", "t1", "u1", "u2"})
+                  .planNode();
+  AssertQueryBuilder(plan, duckDbQueryRunner_)
+      .assertResults("SELECT t0, t1, u1, u2 FROM t, u WHERE t0 = u0");
+}
+
 TEST_P(MultiThreadedHashJoinTest, joinWithCancellation) {
   HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
       .numDrivers(numDrivers_)

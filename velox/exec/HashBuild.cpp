@@ -618,6 +618,19 @@ void HashBuild::addInput(RowVectorPtr input) {
 
   newRows_.resize(activeRows_.countSelected());
   rows->newRows(newRows_);
+  // Dense fixed-width input can be stored column by column. This avoids
+  // dispatching the type-specific store operation separately for each cell.
+  if (activeRows_.isAllSelected() && activeRows_.end() >= 32 &&
+      rows->rowSizeOffset() == 0 && spillProbedFlagVector == nullptr) {
+    for (auto i = 0; i < hashers.size(); ++i) {
+      rows->store(hashers[i]->decodedVector(), newRows_, i);
+    }
+    for (auto i = 0; i < dependentChannels_.size(); ++i) {
+      rows->store(*decoders_[i], newRows_, i + hashers.size());
+    }
+    return;
+  }
+
   int32_t newRowIndex{0};
   activeRows_.applyToSelected([&](auto rowIndex) {
     char* newRow = newRows_[newRowIndex++];
