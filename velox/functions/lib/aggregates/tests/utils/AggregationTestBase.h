@@ -307,13 +307,4 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
       const std::unordered_map<std::string, std::string>& config);
 };
 
-/// Returns the variable-length bytes retained by a single group after
-/// aggregating 'args'. Use this to check bounds on memory retained when
-/// the accumulator replaces a large value with a smaller one.
-uint32_t aggregateAndReadRowSize(
-    memory::MemoryPool* pool,
-    const std::string& name,
-    const TypePtr& intermediateType,
-    const std::vector<VectorPtr>& args);
-
 } // namespace facebook::velox::functions::aggregate::test

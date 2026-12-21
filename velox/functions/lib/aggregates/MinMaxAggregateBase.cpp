@@ -16,11 +16,11 @@
 
 #include "velox/functions/lib/aggregates/MinMaxAggregateBase.h"
 
-#include <cstring>
 #include <limits>
 #include "velox/functions/lib/CheckNestedNulls.h"
 #include "velox/functions/lib/aggregates/Compare.h"
 #include "velox/functions/lib/aggregates/SimpleNumericAggregate.h"
+#include "velox/functions/lib/aggregates/SingleStringAccumulator.h"
 #include "velox/functions/lib/aggregates/SingleValueAccumulator.h"
 #include "velox/type/FloatingPointUtil.h"
 #include "velox/vector/AggregationHook.h"
@@ -622,70 +622,6 @@ class MinAggregate : public MinMaxAggregateBase {
   }
 };
 
-// The current min or max of a VARCHAR or VARBINARY group. A value longer than
-// StringView::kInlineSize is copied into the HashStringAllocator: sizes up to
-// HashStringAllocator::Header::kSizeMask use allocate() (and are recovered via
-// headerOf() for in-place reuse when later values fit), while larger values use
-// allocateFromPool() / freeToPool().
-struct StringMinMaxAccumulator {
-  StringView value;
-
-  void write(StringView newValue, HashStringAllocator* allocator) {
-    if (newValue.isInline()) {
-      destroy(allocator);
-      value = newValue;
-      return;
-    }
-
-    const size_t newSize = newValue.size();
-    if (newSize > HashStringAllocator::Header::kSizeMask) {
-      if (!value.isInline() && value.size() == newSize) {
-        auto* data = const_cast<char*>(value.data());
-        std::memcpy(data, newValue.data(), newSize);
-        value = StringView(data, static_cast<int32_t>(newSize));
-        return;
-      }
-      auto* data = static_cast<char*>(allocator->allocateFromPool(newSize));
-      std::memcpy(data, newValue.data(), newSize);
-      destroy(allocator);
-      value = StringView(data, static_cast<int32_t>(newSize));
-      return;
-    }
-
-    const auto size = static_cast<int32_t>(newSize);
-    if (!value.isInline() &&
-        value.size() <= HashStringAllocator::Header::kSizeMask) {
-      auto* header = HashStringAllocator::headerOf(value.data());
-      const int32_t capacity = header->size();
-      // Keep at least a fourfold gap between growing and shrinking a large
-      // buffer to avoid reallocating on small changes in string length.
-      if (size <= capacity &&
-          !(capacity > HashStringAllocator::kMaxAlloc &&
-            size <= capacity / 4)) {
-        std::memcpy(header->begin(), newValue.data(), size);
-        value = StringView(header->begin(), size);
-        return;
-      }
-    }
-
-    auto* newHeader = allocator->allocate(size);
-    std::memcpy(newHeader->begin(), newValue.data(), size);
-    destroy(allocator);
-    value = StringView(newHeader->begin(), size);
-  }
-
-  void destroy(HashStringAllocator* allocator) {
-    if (!value.isInline()) {
-      if (value.size() > HashStringAllocator::Header::kSizeMask) {
-        allocator->freeToPool(const_cast<char*>(value.data()), value.size());
-      } else {
-        allocator->free(HashStringAllocator::headerOf(value.data()));
-      }
-      value = StringView();
-    }
-  }
-};
-
 // min / max of VARCHAR and VARBINARY. Compares StringViews directly, without
 // deserializing the current value for every input row.
 template <bool isMax>
@@ -700,11 +636,11 @@ class StringMinMaxAggregate : public exec::Aggregate {
   }
 
   int32_t accumulatorFixedWidthSize() const override {
-    return sizeof(StringMinMaxAccumulator);
+    return sizeof(SingleStringAccumulator);
   }
 
   int32_t accumulatorAlignmentSize() const override {
-    return alignof(StringMinMaxAccumulator);
+    return alignof(SingleStringAccumulator);
   }
 
   bool supportsToIntermediate() const override {
@@ -739,7 +675,7 @@ class StringMinMaxAggregate : public exec::Aggregate {
       if (isNull(group)) {
         flatResult->setNull(i, true);
       } else {
-        flatResult->set(i, value<StringMinMaxAccumulator>(group)->value);
+        flatResult->set(i, value<SingleStringAccumulator>(group)->value());
       }
     }
   }
@@ -792,8 +728,8 @@ class StringMinMaxAggregate : public exec::Aggregate {
 
     const bool groupIsNull = isNull(group);
     bool hasValue = !groupIsNull;
-    StringView best =
-        hasValue ? value<StringMinMaxAccumulator>(group)->value : StringView();
+    StringView best = hasValue ? value<SingleStringAccumulator>(group)->value()
+                               : StringView();
     bool updated{false};
     forEachNonConstant(rows, [&](vector_size_t /*i*/, StringView candidate) {
       if (!hasValue || (isMax ? candidate > best : candidate < best)) {
@@ -821,14 +757,14 @@ class StringMinMaxAggregate : public exec::Aggregate {
       folly::Range<const vector_size_t*> indices) override {
     exec::Aggregate::setAllNulls(groups, indices);
     for (auto i : indices) {
-      new (groups[i] + offset_) StringMinMaxAccumulator();
+      new (groups[i] + offset_) SingleStringAccumulator();
     }
   }
 
   void destroyInternal(folly::Range<char**> groups) override {
     for (auto group : groups) {
       if (isInitialized(group)) {
-        value<StringMinMaxAccumulator>(group)->destroy(allocator_);
+        value<SingleStringAccumulator>(group)->destroy(allocator_);
       }
     }
   }
@@ -867,9 +803,9 @@ class StringMinMaxAggregate : public exec::Aggregate {
   }
 
   void writeValue(char* group, StringView newValue, bool groupIsNull) {
-    auto* accumulator = value<StringMinMaxAccumulator>(group);
-    if (accumulator->value.isInline() && newValue.isInline()) {
-      accumulator->value = newValue;
+    auto* accumulator = value<SingleStringAccumulator>(group);
+    if (accumulator->value().isInline() && newValue.isInline()) {
+      accumulator->write(newValue, allocator_);
     } else {
       auto tracker = trackRowSize(group);
       accumulator->write(newValue, allocator_);
@@ -880,11 +816,11 @@ class StringMinMaxAggregate : public exec::Aggregate {
   }
 
   void update(char* group, StringView newValue) {
-    auto* accumulator = value<StringMinMaxAccumulator>(group);
+    auto* accumulator = value<SingleStringAccumulator>(group);
     const bool groupIsNull = isNull(group);
     if (groupIsNull ||
-        (isMax ? newValue > accumulator->value
-               : newValue < accumulator->value)) {
+        (isMax ? newValue > accumulator->value()
+               : newValue < accumulator->value())) {
       writeValue(group, newValue, groupIsNull);
     }
   }

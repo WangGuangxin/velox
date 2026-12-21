@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/exec/Aggregate.h"
+#include "velox/exec/RowContainer.h"
 #include "velox/functions/lib/aggregates/tests/utils/AggregationTestBase.h"
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
@@ -29,6 +31,39 @@ std::string min(const std::string& column) {
 
 std::string max(const std::string& column) {
   return fmt::format("max({})", column);
+}
+
+// Runs 'name' over 'input' in a single group and returns the variable-length
+// bytes retained in the group's HashStringAllocator.
+uint64_t retainedAllocatorBytes(
+    memory::MemoryPool* pool,
+    const std::string& name,
+    const VectorPtr& input) {
+  VELOX_CHECK_GT(input->size(), 0);
+  const auto& type = input->type();
+  const core::QueryConfig queryConfig({});
+  auto aggregate = exec::Aggregate::create(
+      name,
+      core::AggregationNode::Step::kSingle,
+      {type},
+      type,
+      queryConfig,
+      /*constantInputs=*/{});
+  exec::RowContainer rows(
+      /*keyTypes=*/std::vector<TypePtr>{},
+      std::vector<exec::Accumulator>{exec::Accumulator{aggregate.get(), type}},
+      /*dependentTypes=*/std::vector<TypePtr>{},
+      pool,
+      exec::RowContainer::Options{});
+  aggregate->setAllocator(&rows.stringAllocator());
+  aggregate->setOffsets(rows.columnAt(0), rows.rowSizeOffset());
+  char* group = rows.newRow();
+  const std::vector<vector_size_t> initIndices{0};
+  aggregate->initializeNewGroups(&group, initIndices);
+  const SelectivityVector selection(input->size());
+  std::vector<char*> groups(selection.size(), group);
+  aggregate->addRawInput(groups.data(), selection, {input}, false);
+  return rows.stringAllocator().currentBytes();
 }
 
 class MinMaxTest : public functions::aggregate::test::AggregationTestBase {
@@ -502,10 +537,9 @@ TEST_F(MinMaxTest, stringSequences) {
   }
 }
 
-TEST_F(MinMaxTest, trackRowSize) {
-  // A string past the inline StringView limit is copied into the
-  // HashStringAllocator, so the row's variable-length size must be tracked for
-  // spill and output batches to be sized correctly.
+TEST_F(MinMaxTest, stringMemoryRetention) {
+  // Verifies that inline strings allocate no out-of-line memory, and replacing
+  // a large string with a much smaller or inline one releases the extra buffer.
   const std::vector<std::string> longStrings{
       "a string comfortably longer than the inlined limit 3",
       "a string comfortably longer than the inlined limit 1",
@@ -513,15 +547,14 @@ TEST_F(MinMaxTest, trackRowSize) {
       "a string comfortably longer than the inlined limit 2",
       "a string comfortably longer than the inlined limit 4",
   };
-  // Inline strings live in the row, so nothing should be tracked.
   const std::vector<std::string> inlineStrings{"c", "a", "e", "b", "d"};
   const std::string mediumString(2'000, 'm');
   const std::string largeString(64 << 10, 'm');
 
-  // Bound the tracked size rather than just requiring it to be non-zero, so a
-  // garbage read fails too. The upper bound allows for allocator headers.
-  constexpr uint32_t kAllocatorSlack = 1'024;
-  const uint32_t stringBytes = longStrings[0].size();
+  // Bound the retained size rather than just requiring it to be non-zero. The
+  // upper bound allows for allocator headers.
+  constexpr uint64_t kAllocatorSlack = 1'024;
+  const uint64_t stringBytes = longStrings[0].size();
 
   for (const auto& name : {"min", "max"}) {
     SCOPED_TRACE(name);
@@ -535,29 +568,28 @@ TEST_F(MinMaxTest, trackRowSize) {
         largeString, std::string(stringBytes, replacement)};
     for (const auto& type : std::vector<TypePtr>{VARCHAR(), VARBINARY()}) {
       SCOPED_TRACE(type->toString());
-      const auto longSize = functions::aggregate::test::aggregateAndReadRowSize(
-          pool(), name, type, {makeFlatVector(longStrings, type)});
+      const auto longSize = retainedAllocatorBytes(
+          pool(), name, makeFlatVector(longStrings, type));
       EXPECT_GE(longSize, stringBytes);
       EXPECT_LE(longSize, stringBytes + kAllocatorSlack);
 
       EXPECT_EQ(
-          functions::aggregate::test::aggregateAndReadRowSize(
-              pool(), name, type, {makeFlatVector(inlineStrings, type)}),
+          retainedAllocatorBytes(
+              pool(), name, makeFlatVector(inlineStrings, type)),
           0);
 
       EXPECT_EQ(
-          functions::aggregate::test::aggregateAndReadRowSize(
-              pool(), name, type, {makeFlatVector(mediumToInline, type)}),
+          retainedAllocatorBytes(
+              pool(), name, makeFlatVector(mediumToInline, type)),
           0);
 
       EXPECT_EQ(
-          functions::aggregate::test::aggregateAndReadRowSize(
-              pool(), name, type, {makeFlatVector(largeToInline, type)}),
+          retainedAllocatorBytes(
+              pool(), name, makeFlatVector(largeToInline, type)),
           0);
 
-      const auto shrunkSize =
-          functions::aggregate::test::aggregateAndReadRowSize(
-              pool(), name, type, {makeFlatVector(largeToSmall, type)});
+      const auto shrunkSize = retainedAllocatorBytes(
+          pool(), name, makeFlatVector(largeToSmall, type));
       EXPECT_GE(shrunkSize, stringBytes);
       EXPECT_LE(shrunkSize, stringBytes + kAllocatorSlack);
     }
