@@ -118,6 +118,17 @@ TEST(GreaterThanBitmap, generatesExpectedBitmasks) {
   EXPECT_EQ(
       GreaterThanBitmap(levels.data(), /*num_levels=*/64, /*rhs*/ 6),
       0x8080808080808080);
+
+  // Exercise every tail length from 0 through 64 on exact-sized buffers.
+  for (int64_t length = 0; length <= 64; ++length) {
+    SCOPED_TRACE(length);
+    std::vector<int16_t> prefix(levels.begin(), levels.begin() + length);
+    uint64_t expected{0};
+    for (int64_t i = 0; i < length; ++i) {
+      expected |= static_cast<uint64_t>(prefix[i] > 3) << i;
+    }
+    EXPECT_EQ(GreaterThanBitmap(prefix.data(), length, 3), expected);
+  }
 }
 #endif
 
